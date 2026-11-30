@@ -32,6 +32,10 @@ running the chats (the user) is the only one who runs commands, commits and push
   tcsh gets them from `scam_env.csh`, bash (Derecho/Izumi windows) from `hpc_env.sh` (add
   `source ~/workbench/hpc_env.sh` to `~/.bashrc`); both **export** them, so they also work in
   `bash -c`, scripts and batch jobs. To add one, edit `paths.list`, commit, pull, re-source.
+- **Files from the chats:** patches and scripts go through the workbench `drop/` folder, not a
+  laptop's Downloads: on the laptop that downloaded them, `scripts/wb_drop ~/Downloads/<file>`
+  (copies, commits, pushes, prints the md5); on Derecho/Izumi, `git -C $WB pull --ff-only` and use
+  `$WB/drop/<file>`. Chats write their commands with `$WB/drop/<file>` paths.
 - **Commands that work in either shell:** commands from a chat use only these shared variables
   or absolute paths (`git -C <path>`, never "cd there first"), and nothing shell-specific
   inline: no variable assignments (`X=...` / `set X = ...`), no loops, no `2>&1` or `>&`, no

@@ -1,0 +1,18 @@
+#!/bin/bash
+# wb_drop: put files from a chat into the workbench drop/ folder and push them, so
+# Derecho and Izumi get them with `git -C $WB pull` (see drop/README.md).
+# Usage: wb_drop ~/Downloads/a.patch [~/Downloads/b.sh ...]
+set -e
+wb=$(cd "$(dirname "$0")/.." && pwd)
+[ $# -gt 0 ] || { echo "usage: wb_drop <file> [file ...]"; exit 1; }
+git -C "$wb" pull -q --ff-only
+for f in "$@"; do
+  cp "$f" "$wb/drop/"
+  n=$(basename "$f")
+  if command -v md5sum >/dev/null; then s=$(md5sum "$wb/drop/$n" | cut -d' ' -f1); else s=$(md5 -q "$wb/drop/$n"); fi
+  echo "$n  $s"
+  git -C "$wb" add "drop/$n"
+done
+git -C "$wb" commit -q -m "drop: $(for f in "$@"; do basename "$f"; done | tr '\n' ' ')"
+git -C "$wb" push -q
+echo "pushed; on Derecho/Izumi: git -C \$WB pull --ff-only"
