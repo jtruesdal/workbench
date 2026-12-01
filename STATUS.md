@@ -70,6 +70,13 @@ Notes left by one chat for another workstream. The receiving chat clears its ite
   #1643 precursors (`fix_shared_read_and_carry`, `cam6_4_203_stormspeed_fix_init_oom_clubbmf.100126`,
   `cam6_4_211_plus_oom.101426`). New rule in `WORKFLOW.md` §3/§4 and `scripts/clean_check.sh`, `keep_inspect.sh`,
   `archive_local.sh`.
+- **stormspeed ← stormspeed-unify (2026-12-01):** see `handoffs/2026-12-01_unify-to-stormspeed.md`:
+  (1) HOMME fork tag `stormspeed_homme.02` (nvfortran sort_mod fix, cf. E3SM #9154) is tested and
+  pushed; point `stormspeed`'s `senh/dycore` at it. (2) Nick's condensate loading: review
+  jtruesdal/E3SM#1 (Kokkos untested) and NCAR/StormSPEED#117 (changes answers: ss.08), tag
+  `stormspeed_homme.03`, merge with the review-summary comment. (3) Constants mismatch in every
+  theta-l_kokkos CAM run (Fortran HOMME uses CAM's p0/R/cp/kappa, Hommexx hard-codes HOMME's).
+  (4) ccs_config nh.06 schema error (config_grids_nuopc.xml:2182) for nh.07.
 - **stormspeed ← stormspeed-unify:** CAM's `bld/configure` takes a single `-cppdefs` value (Getopt `cppdefs=s`): when
   chained testmods each `--append CAM_CONFIG_OPTS=' -cppdefs ...'`, only the last survives. Check any StormSPEED testmods
   that chain `-cppdefs` (check the case's `env_build.xml`); unify's fix is one macro per mode plus a header.
