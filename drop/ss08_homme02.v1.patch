@@ -1,0 +1,38 @@
+From b5306ed4135e9621912c4c5f4b85003ade41e77d Mon Sep 17 00:00:00 2001
+From: John Truesdale <jet@ucar.edu>
+Date: Tue, 1 Dec 2026 00:51:17 +0000
+Subject: [PATCH] HOMME: stormspeed_homme.02 (nvfortran sort_mod fix)
+
+src/dynamics/senh/dycore: jtruesdal/E3SM tag stormspeed_homme.01 -> .02
+(0aab3626db -> 3d21502507).  The only change is sort_mod.F90: cmp_ints gets
+the named C binding label bind(c, name='homme_cmp_ints') instead of
+bind(c, name=''), which nvfortran rejects (NVFORTRAN-S-1009 interface
+mismatch with the qsort interface's bind(c) dummy).  Answer-neutral.
+---
+ .gitmodules              | 2 +-
+ src/dynamics/senh/dycore | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/.gitmodules b/.gitmodules
+index bea9a0a..2d9c9bb 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -210,7 +210,7 @@ path = src/dynamics/senh/dycore
+ url = https://github.com/jtruesdal/E3SM.git
+ fxrequired = AlwaysRequired
+ fxsparse = ../.e3sm_sparse_checkout
+-	fxtag = stormspeed_homme.01
++	fxtag = stormspeed_homme.02
+ fxDONOTUSEurl = https://github.com/jtruesdal/E3SM.git
+ 
+ [submodule "tuv-x"]
+diff --git a/src/dynamics/senh/dycore b/src/dynamics/senh/dycore
+index 0aab362..3d21502 160000
+--- a/src/dynamics/senh/dycore
++++ b/src/dynamics/senh/dycore
+@@ -1 +1 @@
+-Subproject commit 0aab3626db1e6e6e0ca14cbb151215d3adf907c5
++Subproject commit 3d21502507e0cdf60b942c7251cea87b9c50e49f
+-- 
+2.43.0
+
