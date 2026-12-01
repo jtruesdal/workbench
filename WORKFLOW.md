@@ -4,6 +4,21 @@ Several AI chats work on related parts of the CAM/SCAM effort at the same time.
 This file is the shared set of conventions. Every chat follows it; the person
 running the chats (the user) is the only one who runs commands, commits and pushes.
 
+## 0. Quick start for a new chat
+
+Read this file, then `STATUS.md` and the newest handoff for your workstream (section 2). In short:
+- **Machines:** John's laptop (zsh/bash; `local_env.sh` gives `to_derecho`, `to_izumi`,
+  `from_derecho`, `chk`, `fixpaste`), Derecho and Izumi (tmux session `scam` via `scamtmux`;
+  windows are tcsh or bash; `scam_env.csh` / `hpc_env.sh` set the shared variables).
+- **Commands you give** work in tcsh and bash (section 3), use `$WB`, `$SCR`, `$SIMA`, ... from
+  `paths.list` or absolute paths, one step per turn with the expected output; builds only through
+  `qcmd` (Derecho) or batch jobs (Izumi); John runs everything that pushes, tags or writes baselines.
+- **Files you hand over:** a unique name and an md5. They reach the HPC side by `wb_drop` on a laptop
+  that can push (then `$WB/drop/<file>` after `git -C $WB pull`) or `to_derecho` (lands in `~/inbox`).
+- **Live dashboard** (section 3b): keep your task card, work log, jobs and test ids current yourself.
+- **End of a session:** propose the STATUS.md row update (and a handoff for larger transitions) as a
+  patch (section 4).
+
 ## 1. One chat per workstream
 
 - Each workstream has exactly one row in `STATUS.md` and one chat (in the
@@ -196,6 +211,11 @@ chat:
   (e.g. `Host dtmux` -> `derecho3.hpc.ucar.edu`) is for the tmux session. Then:
   `to_derecho FILE... [-d DIR]` / `to_izumi ...` (copy, then print md5 to compare),
   `from_derecho PATH`, `latest` (newest downloads), `chk FILE` (md5).
+  To push from a laptop (needed for `scripts/wb_drop`): set the git identity once
+  (`git config --global user.name ...`, `user.email ...`, the same as on Derecho:
+  `git -C $WB log -1 --format='%an <%ae>'`) and give git GitHub access (`gh auth login`, HTTPS,
+  "authenticate Git"; or an SSH key registered with GitHub and the workbench remote switched to
+  `git@github.com:jtruesdal/workbench.git`). A laptop without this can still `to_derecho`.
 - **Stuck paste mode:** if pasted text arrives wrapped in `00~ ... 01~` (or
   `^[[200~ ... ^[[201~`), the terminal's bracketed-paste mode was left on, usually
   by a remote program that ended abruptly. Run `fixpaste` in that shell (defined
