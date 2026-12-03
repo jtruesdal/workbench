@@ -1,0 +1,1905 @@
+From 8bc38e846c3ad9ba0cc7707e8dd838ae392bd0a9 Mon Sep 17 00:00:00 2001
+From: Nicholas Androski <nandrosk@umich.edu>
+Date: Wed, 18 Nov 2026 21:08:27 -0700
+Subject: [PATCH 1/4] SE-NH: condensate water loading through
+ water_species_in_air
+
+Connect CAM's water_species_in_air to HOMME theta-l condensate water
+loading (HOMME port of mt5555/E3SM PR #10), so dp3d carries the mass of
+dry air, vapor and the listed condensates.
+
+- dycore submodule: HOMME water_loading, condensate_idx, get_q_dry and
+  get_R_star(R, q_dry, qv) (371f313e69, on stormspeed_homme.01).
+- dyn_comp.F90: set HOMME water_loading and condensate_idx from
+  water_species_in_air before HOMME initializes, so CAM and HOMME use one
+  species list. set_thermostate receives the full tracer array.
+- dp_coupling.F90: pdeldry = pdel*(1 - sum of the listed water species),
+  kept through set_state_pdry(state, .false.) so pintdry/pmiddry and the
+  wet<->dry conversions (and Kessler's dry mixing ratios and density) use
+  the same dry mass as HOMME; update cp_or_cv_dycore each physics step.
+- air_composition.F90: cp_or_cv_dycore = cpd*R*/Rd for SENH, HOMME's
+  constant-kappa enthalpy.
+- namelist_defaults_senh.xml: water_species_in_air='Q' for theta-l
+  (loading off by default, as in HOMME/EAM).
+
+AI disclosure: prepared with Claude Code (Anthropic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+[Rebased onto cam6_4_219_ss.08 by jtruesdal: HOMME submodule pointer and .gitmodules fxtag set to
+jtruesdal/E3SM stormspeed_homme.03 (1797a6339b = stormspeed_homme.02 + this port).]
+---
+ .gitmodules                                   |  2 +-
+ bld/namelist_files/namelist_defaults_senh.xml |  6 +++
+ src/dynamics/senh/dp_coupling.F90             | 42 ++++++++++++++++++-
+ src/dynamics/senh/dycore                      |  2 +-
+ src/dynamics/senh/dyn_comp.F90                | 27 +++++++++++-
+ src/utils/air_composition.F90                 | 11 +++++
+ 6 files changed, 85 insertions(+), 5 deletions(-)
+
+diff --git a/.gitmodules b/.gitmodules
+index 2d9c9bb..45f8783 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -210,7 +210,7 @@ path = src/dynamics/senh/dycore
+ url = https://github.com/jtruesdal/E3SM.git
+ fxrequired = AlwaysRequired
+ fxsparse = ../.e3sm_sparse_checkout
+-	fxtag = stormspeed_homme.02
++	fxtag = stormspeed_homme.03
+ fxDONOTUSEurl = https://github.com/jtruesdal/E3SM.git
+ 
+ [submodule "tuv-x"]
+diff --git a/bld/namelist_files/namelist_defaults_senh.xml b/bld/namelist_files/namelist_defaults_senh.xml
+index 6f8149a..21aa033 100644
+--- a/bld/namelist_files/namelist_defaults_senh.xml
++++ b/bld/namelist_files/namelist_defaults_senh.xml
+@@ -180,4 +180,10 @@
+ <se_hypervis_order   se_dyn_target="theta-l"  > 2 </se_hypervis_order>
+ <se_hypervis_order   se_dyn_target="preqx"    > 2 </se_hypervis_order>
+ 
++<!-- ================================================================== -->
++<!-- Defaults for composition of air                                    -->
++<!-- ================================================================== -->
++<water_species_in_air se_dyn_target="theta-l" > 'Q' </water_species_in_air>
++
++
+ </namelist_defaults>
+diff --git a/src/dynamics/senh/dp_coupling.F90 b/src/dynamics/senh/dp_coupling.F90
+index 743fb32..5f0c475 100644
+--- a/src/dynamics/senh/dp_coupling.F90
++++ b/src/dynamics/senh/dp_coupling.F90
+@@ -228,6 +228,15 @@ CONTAINS
+        end do ! m
+     end do ! icol
+ 
++    ! The SENH dycore uses moist mixing ratios (mmr) where
++    ! moist air mass is defined by water_species_in_air.
++    ! dme_adjust, check_energy, and temperature scaling
++    ! must be consistent to match assumptions in CAM physics 
++
++    ! by the end of physics the following should be true:
++    ! 1. ps, pdel include dry air, water vapor, and any other thermodynamically active species
++    ! 2. 'wet' constituents are wet mmr w.r.t moist air defined by water_species_in_air
++    ! 3. 'dry' constituents have been converted to dry mixing ratios
+     call t_startf('derived_phys')
+     call derived_phys(phys_state,phys_tend,pbuf2d)
+     call t_stopf('derived_phys')
+@@ -445,6 +454,10 @@ CONTAINS
+     use physics_buffer, only : physics_buffer_desc, pbuf_get_chunk
+     use constituents,  only: qmin
+     use physconst,     only: gravit, zvir, cappa
++    use cam_thermo,    only: cam_thermo_water_update
++    use air_composition, only: thermodynamic_active_species_num,dry_air_species_num
++    use air_composition, only: thermodynamic_active_species_idx
++    use dyn_tests_utils, only: vc_moist_pressure
+     use spmd_utils,    only: masterproc
+     use ppgrid,        only: pver
+     use geopotential,  only: geopotential_t
+@@ -473,7 +486,8 @@ CONTAINS
+     real(r8) :: ke_glob(1),se_glob(1)
+     real(r8) :: zvirv(pcols,pver)    ! Local zvir array pointer
+ 
+-    integer :: m, i, k, ncol
++    real(r8) :: factor_array(pcols,nlev)
++    integer :: m, i, k, ncol, m_cnst
+ 
+     ! Needed for "update_dry_static_energy" CCPP scheme
+     integer :: errflg
+@@ -513,11 +527,32 @@ CONTAINS
+           end do
+        end do
+ 
++! compute pdeldry for to_dry_factor in cam_thermo_water_update
++      factor_array(:,:) = 1.0_r8 
++      do k=1,nlev
++         do i=1,ncol
++            do m_cnst=dry_air_species_num + 1,thermodynamic_active_species_num
++             m = thermodynamic_active_species_idx(m_cnst)
++             ! q's are moist, so factor_array represents the dry moist mixing ratio = (dry_air_density / moist_air_density)
++             factor_array(i,k) = factor_array(i,k)-phys_state(lchnk)%q(i,k,m)
++            end do
++            ! pdeldry = pdel*factor_array = (-moist_air_density * dphi) * (dry_air_density / moist_air_density) = (-dry_air_density * dphi) = dpeldry
++            phys_state(lchnk)%pdeldry (i,k) = phys_state(lchnk)%pdel(i,k)*factor_array(i,k)
++        end do
++      end do
++
++
+ !-----------------------------------------------------------------------------------
+ !  Need to fill zvirv 2D variables to be compatible with geopotential_t interface
+ !-----------------------------------------------------------------------------------
+        zvirv(:,:) = zvir
+ !
++! update cp_dycore in module air_composition.
++! (note: at this point q is moist)
++!
++       call cam_thermo_water_update(phys_state(lchnk)%q(1:ncol,:,:), lchnk, ncol, vc_moist_pressure,&
++                                    to_dry_factor=phys_state(lchnk)%pdel(:ncol,:)/phys_state(lchnk)%pdeldry(:ncol,:))
++!
+ ! Compute initial geopotential heights
+ !
+ 
+@@ -535,7 +570,10 @@ CONTAINS
+ !        back to wet. (in APE, all tracers are wet, so it is ok for now)
+ !
+ ! Convert dry type constituents from moist to dry mixing ratio
+-       call set_state_pdry(phys_state(lchnk), .true.)	 ! First get dry pressure to use for this timestep
++       ! pdeldry was computed above from every species in water_species_in_air; keep it
++       ! (pdeld_calc=.false.) so pintdry/pmiddry/psdry and the wet<->dry conversions use
++       ! the same dry mass as HOMME. pdeld_calc=.true. would recompute pdeldry from vapor only.
++       call set_state_pdry(phys_state(lchnk), .false.)
+        call set_wet_to_dry(phys_state(lchnk), convert_cnst_type='dry')    ! Dynamics had moist, physics wants dry.
+ !
+ ! Ensure tracers are all positive
+diff --git a/src/dynamics/senh/dycore b/src/dynamics/senh/dycore
+index 3d21502..1797a63 160000
+--- a/src/dynamics/senh/dycore
++++ b/src/dynamics/senh/dycore
+@@ -1 +1 @@
+-Subproject commit 3d21502507e0cdf60b942c7251cea87b9c50e49f
++Subproject commit 1797a6339b476bf67dae9e9f25859aa870e75d72
+diff --git a/src/dynamics/senh/dyn_comp.F90 b/src/dynamics/senh/dyn_comp.F90
+index 9a925da..01e945a 100644
+--- a/src/dynamics/senh/dyn_comp.F90
++++ b/src/dynamics/senh/dyn_comp.F90
+@@ -681,6 +681,8 @@ subroutine dyn_init(dyn_in, dyn_out)
+     use air_composition,    only: thermodynamic_active_species_liq_idx,thermodynamic_active_species_ice_idx
+     use air_composition,    only: thermodynamic_active_species_liq_idx_dycore,thermodynamic_active_species_ice_idx_dycore
+     use air_composition,    only: thermodynamic_active_species_liq_num, thermodynamic_active_species_ice_num
++    use air_composition,    only: dry_air_species_num
++    use control_mod,        only: water_loading, num_condensates, condensate_idx, max_condensates
+     use dyn_grid,         only: elem
+     use cam_control_mod,  only: aqua_planet, ideal_phys, adiabatic
+     use cam_instance,     only: inst_index
+@@ -741,6 +743,29 @@ subroutine dyn_init(dyn_in, dyn_out)
+        end if
+     end do
+ 
++    ! Condensate water loading in HOMME (theta-l): dp3d is the mass of dry air plus
++    ! every water species listed in water_species_in_air, so HOMME needs the tracer
++    ! indices of the condensates (vapor is always tracer 1). Deriving them from
++    ! water_species_in_air keeps HOMME (R*, applyCAMforcing mass adjustment) and CAM
++    ! (pdeldry, cp_or_cv_dycore, generalized virtual temperature) on the same list.
++    ! water_species_in_air='Q' (the SE-NH default) gives water_loading=.false., which
++    ! reproduces the vapor-only formulation.
++    num_condensates   = 0
++    condensate_idx(:) = 0
++    do m = dry_air_species_num+1, thermodynamic_active_species_num
++       if (thermodynamic_active_species_idx_dycore(m) == 1) cycle ! water vapor
++       num_condensates = num_condensates + 1
++       if (num_condensates > max_condensates) then
++          call endrun(sub//': more condensates in water_species_in_air than HOMME max_condensates')
++       end if
++       condensate_idx(num_condensates) = thermodynamic_active_species_idx_dycore(m)
++    end do
++    water_loading = use_moisture .and. num_condensates > 0
++    if (masterproc) then
++       write(iulog,*) sub//': HOMME water_loading = ', water_loading
++       if (water_loading) write(iulog,*) sub//': HOMME condensate_idx = ', condensate_idx(1:num_condensates)
++    end if
++
+     ! Initialize the import/export objects
+     if(par%dynproc) then
+        dyn_in%elem  => elem
+@@ -1586,7 +1611,7 @@ subroutine read_inidat(dyn_in)
+       ps=elem(ie)%state%ps_v(:,:,tl)
+ #ifdef MODEL_THETA_L
+       elem(ie)%state%w_i = 0.0
+-      call set_thermostate(elem(ie),ps,elem(ie)%derived%FT,hvcoord,elem(ie)%state%Q(:,:,:,1))
++      call set_thermostate(elem(ie),ps,elem(ie)%derived%FT,hvcoord,elem(ie)%state%Q)
+       !FT used as tmp array - reset
+       elem(ie)%derived%FT = 0.0
+ #else
+diff --git a/src/utils/air_composition.F90 b/src/utils/air_composition.F90
+index 67226ac..a5627a0 100644
+--- a/src/utils/air_composition.F90
++++ b/src/utils/air_composition.F90
+@@ -659,6 +659,7 @@ CONTAINS
+       use cam_abortutils,  only: endrun
+       use string_utils,    only: int2str
+       use dyn_tests_utils, only: vc_height, vc_moist_pressure, vc_dry_pressure
++      use dycore,          only: dycore_is
+       real(r8),           intent(in) :: mmr(:,:,:) ! constituents array
+       integer,            intent(in) :: lchnk      ! Chunk number
+       integer,            intent(in) :: ncol       ! number of columns
+@@ -679,6 +680,16 @@ CONTAINS
+         !
+         cp_or_cv_dycore(:ncol,:,lchnk)=cp_or_cv_dycore(:ncol,:,lchnk)*&
+              (cpairv(:ncol,:,lchnk)-rairv(:ncol,:,lchnk)) /rairv(:ncol,:,lchnk)
++      else if (dycore_is('SENH')) then
++         call get_R(mmr(:ncol,:,:), thermodynamic_active_species_idx, &
++             cp_or_cv_dycore(:ncol,:,lchnk), fact=to_dry_factor, Rdry=rairv(:ncol,:,lchnk))
++        !
++        ! internal energy coefficient for SENH which uses a constant-kappa approximation
++        ! (equation 93 in Eldred et al. 2023; https://rmets.onlinelibrary.wiley.com/doi/epdf/10.1002/qj.4353)
++        ! cp = cpd * R/Rd
++        !
++        cp_or_cv_dycore(:ncol,:,lchnk)=cp_or_cv_dycore(:ncol,:,lchnk)*&
++             cpairv(:ncol,:,lchnk) / rairv(:ncol,:,lchnk)
+       else if (vcoord==vc_moist_pressure) then
+         ! no update needed for moist pressure vcoord
+       else
+-- 
+2.43.0
+
+
+From 68d8b35edf69453ebc6d44f286bcae0be5c6799c Mon Sep 17 00:00:00 2001
+From: Nicholas Androski <nandrosk@umich.edu>
+Date: Wed, 18 Nov 2026 21:08:27 -0700
+Subject: [PATCH 2/4] SE-NH: keep the preqx target vapor-only
+
+HOMME condensate water loading is implemented only for theta-l
+(preqx has its own element_ops without get_q_dry). Without a preqx
+default, preqx would take CAM's microphysics water_species_in_air list
+and add condensate mass to dp3d without the matching gas constant.
+
+- namelist_defaults_senh.xml: water_species_in_air='Q' for preqx.
+- dyn_comp.F90: water_loading is set only under MODEL_THETA_L; preqx
+  aborts with a clear message if condensates are listed.
+
+AI disclosure: prepared with Claude Code (Anthropic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ bld/namelist_files/namelist_defaults_senh.xml |  1 +
+ src/dynamics/senh/dyn_comp.F90                | 10 ++++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/bld/namelist_files/namelist_defaults_senh.xml b/bld/namelist_files/namelist_defaults_senh.xml
+index 21aa033..f02280b 100644
+--- a/bld/namelist_files/namelist_defaults_senh.xml
++++ b/bld/namelist_files/namelist_defaults_senh.xml
+@@ -184,6 +184,7 @@
+ <!-- Defaults for composition of air                                    -->
+ <!-- ================================================================== -->
+ <water_species_in_air se_dyn_target="theta-l" > 'Q' </water_species_in_air>
++<water_species_in_air se_dyn_target="preqx"   > 'Q' </water_species_in_air>
+ 
+ 
+ </namelist_defaults>
+diff --git a/src/dynamics/senh/dyn_comp.F90 b/src/dynamics/senh/dyn_comp.F90
+index 01e945a..846aeb2 100644
+--- a/src/dynamics/senh/dyn_comp.F90
++++ b/src/dynamics/senh/dyn_comp.F90
+@@ -760,7 +760,17 @@ subroutine dyn_init(dyn_in, dyn_out)
+        end if
+        condensate_idx(num_condensates) = thermodynamic_active_species_idx_dycore(m)
+     end do
++#ifdef MODEL_THETA_L
+     water_loading = use_moisture .and. num_condensates > 0
++#else
++    ! preqx: HOMME water loading (get_q_dry, R* with condensates) exists only in theta-l,
++    ! so preqx stays vapor-only; listing condensates would add their mass to dp3d
++    ! without their effect on the gas constant.
++    if (num_condensates > 0) then
++       call endrun(sub//': water_species_in_air may list only Q for the preqx target')
++    end if
++    water_loading = .false.
++#endif
+     if (masterproc) then
+        write(iulog,*) sub//': HOMME water_loading = ', water_loading
+        if (water_loading) write(iulog,*) sub//': HOMME condensate_idx = ', condensate_idx(1:num_condensates)
+-- 
+2.43.0
+
+
+From c653ad13d12de7ea84fd65f205471ce592b5ae9e Mon Sep 17 00:00:00 2001
+From: Nicholas Androski <nandrosk@umich.edu>
+Date: Wed, 18 Nov 2026 21:08:27 -0700
+Subject: [PATCH 3/4] SE-NH: energy-consistent physics forcing and dme
+ diagnostics
+
+- physpkg.F90 (cam, cam7, simple): for SENH, rescale the physics T
+  increment by cpairv/cp_or_cv_dycore at the end of tphysac, as for SE
+  and MPAS. HOMME applies physics heating at constant (nonhydrostatic)
+  pressure, so the dycore gains cp*dT with cp* = cpd*R*/Rd.
+- physpkg.F90 (cam, cam7, simple): SENH branch for physics_dme_adjust.
+  HOMME's applyCAMforcing_tracers does the moist-mass adjustment, so the
+  call is diagnostic only and the state is restored afterwards. It is not
+  gated by thermo_budget_history, so the physics_dme_adjust snapshots work
+  with the budgets off (cost: one column-local pass per step).
+- check_energy.F90: SENH dycore-energy diagnostics use the SE energy
+  formula with cp_or_cv_dycore (check_energy_timestep_init,
+  check_energy_cam_chng and tot_energy_phys).
+- physics_types.F90: SENH no longer returns early from
+  physics_dme_adjust; comment explains the diagnostic-only use.
+- cam_budget.F90, senh/dycore_budget.F90: enable the thermodynamic
+  budgets and their printing for SENH on the GLL grid.
+
+AI disclosure: prepared with Claude Code (Anthropic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/control/cam_budget.F90          |    6 +-
+ src/dynamics/senh/dycore_budget.F90 | 1031 ++++++++++++++-------------
+ src/physics/cam/check_energy.F90    |   50 +-
+ src/physics/cam/physics_types.F90   |    7 +-
+ src/physics/cam/physpkg.F90         |   46 +-
+ src/physics/cam7/physpkg.F90        |   46 +-
+ src/physics/simple/physpkg.F90      |   44 +-
+ 7 files changed, 702 insertions(+), 528 deletions(-)
+
+diff --git a/src/control/cam_budget.F90 b/src/control/cam_budget.F90
+index 030e96e..248df01 100644
+--- a/src/control/cam_budget.F90
++++ b/src/control/cam_budget.F90
+@@ -98,7 +98,7 @@ CONTAINS
+     ! Write out thermo_budget options
+     if (masterproc) then
+        if (thermo_budget_history) then
+-          if (dycore_is('FV') .or. dycore_is('FV3') .or. dycore_is('SENH')) then
++          if (dycore_is('FV') .or. dycore_is('FV3')) then
+              call endrun(subname//'ERROR thermodynamic budgets not implemented for this dycore')
+           else
+              write(iulog,*)'Thermo budgets will be written to the log file and diagnostics saved to history file:',&
+@@ -171,6 +171,8 @@ CONTAINS
+                 else
+                    gridname='GLL'
+                 end if
++             else if (dycore_is('SENH')) then
++                 gridname='GLL' 
+              else if (dycore_is('MPAS')) then
+                  gridname='mpas_cell'
+              else
+@@ -263,6 +265,8 @@ CONTAINS
+                 else
+                    gridname='GLL'
+                 end if
++             else if (dycore_is('SENH')) then
++                 gridname='GLL' 
+              else if (dycore_is('MPAS')) then
+                 gridname='mpas_cell'
+              else
+diff --git a/src/dynamics/senh/dycore_budget.F90 b/src/dynamics/senh/dycore_budget.F90
+index b8cd4a2..6881459 100644
+--- a/src/dynamics/senh/dycore_budget.F90
++++ b/src/dynamics/senh/dycore_budget.F90
+@@ -3,526 +3,537 @@ use shr_kind_mod, only: r8=>shr_kind_r8
+ implicit none
+ 
+ public :: print_budget
+-!!$real(r8), parameter :: eps      = 1.0E-7_r8
+-!!$real(r8), parameter :: eps_mass = 1.0E-12_r8
+-!!$
+-!!$real(r8), save :: previous_dEdt_adiabatic_dycore    = 0.0_r8
+-!!$real(r8), save :: previous_dEdt_dry_mass_adjust     = 0.0_r8
+-!!$real(r8), save :: previous_dEdt_phys_dyn_coupl_err  = 0.0_r8
++real(r8), parameter :: eps      = 1.0E-7_r8
++real(r8), parameter :: eps_mass = 1.0E-12_r8
++
++real(r8), save :: previous_dEdt_adiabatic_dycore    = 0.0_r8
++real(r8), save :: previous_dEdt_dry_mass_adjust     = 0.0_r8
++real(r8), save :: previous_dEdt_phys_dyn_coupl_err  = 0.0_r8
+ !=========================================================================================
+ contains
+ !=========================================================================================
+ 
+ subroutine print_budget(hstwr)
+ 
+-!!$  use spmd_utils,             only: masterproc
+-!!$  use cam_abortutils,         only: endrun
+-!!$  use cam_logfile,            only: iulog
+-!!$  use cam_budget,             only: cam_budget_get_global, is_cam_budget, thermo_budget_histfile_num, thermo_budget_history
+-!!$  use cam_thermo,             only: thermo_budget_vars_descriptor, thermo_budget_num_vars, thermo_budget_vars_massv, &
+-!!$                                    teidx, seidx, keidx, poidx
+-!!$  use dimensions_mod,         only: use_cslam
+-!!$  use control_mod,            only: ftype
++ use spmd_utils,             only: masterproc
++ use cam_abortutils,         only: endrun
++ use cam_logfile,            only: iulog
++ use cam_budget,             only: cam_budget_get_global, is_cam_budget, thermo_budget_histfile_num, thermo_budget_history
++ use cam_thermo,             only: thermo_budget_vars_descriptor, thermo_budget_num_vars, thermo_budget_vars_massv,thermo_budget_vars, &
++                                   teidx, seidx, keidx, poidx
++ use air_composition, only: thermodynamic_active_species_liq_num
++ use air_composition, only: thermodynamic_active_species_ice_num
++ !use dimensions_mod,         only: use_cslam
++ use control_mod,            only: ftype
+ 
+   ! arguments
+   logical, intent(in) :: hstwr(:)
+ 
+-!!$  ! Local variables
+-!!$  character(len=*), parameter :: subname = 'dycore_budget:print_budgets:'
+-!!$  !
+-!!$  ! physics energy tendencies
+-!!$  !
+-!!$  integer  :: idx(4)
+-!!$  real(r8) :: dEdt_param_physE(4)      ! dE/dt CAM physics using physics E formula (phAP-phBP)
+-!!$  real(r8) :: dEdt_param_dynE(4)       ! dE/dt CAM physics using dycore E (dyAP-dyBP)
+-!!$
+-!!$  real(r8) :: dEdt_efix_physE(4)       ! dE/dt energy fixer using physics E formula (phBP-phBF)
+-!!$  real(r8) :: dEdt_efix_dynE(4)        ! dE/dt energy fixer using dycore E formula (dyBP-dyBF)
+-!!$
+-!!$  real(r8) :: dEdt_dme_adjust_physE(4) ! dE/dt dry mass adjustment using physics E formula (phAM-phAP)
+-!!$  real(r8) :: dEdt_dme_adjust_dynE(4)  ! dE/dt dry mass adjustment using dycore E (dyAM-dyAP)
+-!!$
+-!!$  real(r8) :: dEdt_param_efix_physE(4) ! dE/dt CAM physics + energy fixer using physics E formula (phAP-phBF)
+-!!$  real(r8) :: dEdt_param_efix_dynE(4)  ! dE/dt CAM physics + energy fixer using dycore E formula (dyAP-dyBF)
+-!!$
+-!!$  real(r8) :: dEdt_phys_total_dynE(4)  ! dE/dt physics total using dycore E (dyAM-dyBF)
+-!!$                                       ! physics total = parameterizations + efix + dry-mass adjustment
+-!!$  !
+-!!$  ! SE dycore specific energy tendencies
+-!!$  !
+-!!$  real(r8) :: dEdt_phys_total_in_dyn(4) ! dEdt of physics total in dynamical core
+-!!$                                        ! physics total = parameterizations + efix + dry-mass adjustment
+-!!$  real(r8) :: dEdt_dycore_phys          ! dEdt dycore (estimated in physics)
+-!!$  !
+-!!$  ! mass budgets physics
+-!!$  !
+-!!$  real(r8) :: dMdt_efix                 ! mass tendency energy fixer
+-!!$  real(r8) :: dMdt_parameterizations    ! mass tendency physics paramterizations
+-!!$  real(r8) :: dMdt_dme_adjust           ! mass tendency dry-mass adjustment
+-!!$  real(r8) :: dMdt_phys_total           ! mass tendency physics total (energy fixer + parameterizations + dry-mass adjustment)
+-!!$  !
+-!!$  ! mass budgets dynamics
+-!!$  !
+-!!$  real(r8) :: dMdt_floating_dyn         ! mass tendency floating dynamics (dAL-dBL)
+-!!$  real(r8) :: dMdt_vert_remap           ! mass tendency vertical remapping (dAR-dAD)
+-!!$  real(r8) :: dMdt_del4_fric_heat       ! mass tendency del4 frictional heating (dAH-dCH)
+-!!$  real(r8) :: dMdt_del4_tot             ! mass tendency del4 + del4 frictional heating (dAH-dBH)
+-!!$  real(r8) :: dMdt_residual             ! mass tendency residual (time truncation errors)
+-!!$  real(r8) :: dMdt_phys_total_in_dyn    ! mass tendency physics total in dycore
+-!!$  real(r8) :: dMdt_PDC                  ! mass tendency physics-dynamics coupling
+-!!$  !
+-!!$  ! energy budgets dynamics
+-!!$  !
+-!!$  real(r8) :: dEdt_floating_dyn         ! dE/dt floating dynamics (dAL-dBL)
+-!!$  real(r8) :: dEdt_vert_remap           ! dE/dt vertical remapping (dAR-dAD)
+-!!$  real(r8) :: dEdt_del4                 ! dE/dt del4 (dCH-dBH)
+-!!$  real(r8) :: dEdt_del4_fric_heat       ! dE/dt del4 frictional heating (dAH-dCH)
+-!!$  real(r8) :: dEdt_del4_tot             ! dE/dt del4 + del4 fricitional heating (dAH-dBH)
+-!!$  real(r8) :: dEdt_del2_sponge          ! dE/dt del2 sponge (dAS-dBS)
+-!!$  real(r8) :: dEdt_del2_del4_tot        ! dE/dt explicit diffusion total
+-!!$  real(r8) :: dEdt_residual             ! dE/dt residual (dEdt_floating_dyn-dEdt_del2_del4_tot)
+-!!$  real(r8) :: dEdt_dycore_dyn           ! dE/dt adiabatic dynamical core (calculated in dycore)
+-!!$  !
+-!!$  ! physics-dynamics coupling variables
+-!!$  !
+-!!$  real(r8) :: E_dBF(4)                  ! E of dynamics state at the end of dycore integration (on dycore deomposition)
+-!!$  real(r8) :: E_dyBF(4)                 ! E of physics state using dycore E
+-!!$
+-!!$
+-!!$  real(r8) :: diff, tmp                 ! dummy variables
+-!!$  integer  :: m_cnst, i
+-!!$  character(LEN=*), parameter :: fmt  = "(a40,a15,a1,F6.2,a1,F6.2,a1,E10.2,a5)"
+-!!$  character(LEN=*), parameter :: fmtf = "(a48,F8.4,a6)"
+-!!$  character(LEN=*), parameter :: fmtm = "(a48,E8.2,a9)"
+-!!$  character(LEN=15)           :: str(4)
+-!!$  character(LEN=5)            :: pf     ! pass or fail identifier
+-!!$  !--------------------------------------------------------------------------------------
+-!!$
+-!!$  if (masterproc .and. thermo_budget_history .and. hstwr(thermo_budget_histfile_num)) then
+-!!$    idx(1) = teidx !total energy index
+-!!$    idx(2) = seidx !enthaly index
+-!!$    idx(3) = keidx !kinetic energy index
+-!!$    idx(4) = poidx !surface potential energy index
+-!!$    str(1) = "(total        )"
+-!!$    str(2) = "(enthalpy     )"
+-!!$    str(3) = "(kinetic      )"
+-!!$    str(4) = "(srf potential)"
+-!!$    do i=1,4
+-!!$      !
+-!!$      ! CAM physics energy tendencies
+-!!$      !
+-!!$      call cam_budget_get_global('phAP-phBP',idx(i),dEdt_param_physE(i))
+-!!$      call cam_budget_get_global('phBP-phBF',idx(i),dEdt_efix_physE(i))
+-!!$      call cam_budget_get_global('phAM-phAP',idx(i),dEdt_dme_adjust_physE(i))
+-!!$      call cam_budget_get_global('phAP-phBF',idx(i),dEdt_param_efix_physE(i))
+-!!$      !
+-!!$      ! CAM physics energy tendencies using dycore energy formula scaling
+-!!$      ! temperature tendencies for consistency with CAM physics
+-!!$      !
+-!!$      call cam_budget_get_global('dyAP-dyBP',idx(i),dEdt_param_dynE(i))
+-!!$      call cam_budget_get_global('dyBP-dyBF',idx(i),dEdt_efix_dynE(i))
+-!!$      call cam_budget_get_global('dyAM-dyAP',idx(i),dEdt_dme_adjust_dynE(i))
+-!!$      call cam_budget_get_global('dyAP-dyBF',idx(i),dEdt_param_efix_dynE(i))
+-!!$      call cam_budget_get_global('dyAM-dyBF',idx(i),dEdt_phys_total_dynE(i))
+-!!$      call cam_budget_get_global('dyBF'     ,idx(i),E_dyBF(i))!state beginning physics
+-!!$      !
+-!!$      ! CAM physics energy tendencies in dynamical core
+-!!$      !
+-!!$      call cam_budget_get_global('dBD-dAF',idx(i),dEdt_phys_total_in_dyn(i))
+-!!$      call cam_budget_get_global('dBF'    ,idx(i),E_dBF(i))  !state passed to physics
+-!!$    end do
+-!!$
+-!!$    call cam_budget_get_global('dAL-dBL',teidx,dEdt_floating_dyn)
+-!!$    call cam_budget_get_global('dAR-dAD',teidx,dEdt_vert_remap)
+-!!$    dEdt_dycore_dyn = dEdt_floating_dyn+dEdt_vert_remap
+-!!$
+-!!$    call cam_budget_get_global('dCH-dBH',teidx,dEdt_del4)
+-!!$    call cam_budget_get_global('dAH-dCH',teidx,dEdt_del4_fric_heat)
+-!!$    call cam_budget_get_global('dAH-dBH',teidx,dEdt_del4_tot)
+-!!$    call cam_budget_get_global('dAS-dBS',teidx,dEdt_del2_sponge)
+-!!$    dEdt_del2_del4_tot      = dEdt_del4_tot+dEdt_del2_sponge
+-!!$    dEdt_residual           = dEdt_floating_dyn-dEdt_del2_del4_tot
+-!!$
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"======================================================================"
+-!!$    write(iulog,*)"Total energy diagnostics introduced in Lauritzen and Williamson (2019)"
+-!!$    write(iulog,*)"(DOI:10.1029/2018MS001549)"
+-!!$    write(iulog,*)"======================================================================"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Globally and vertically integrated total energy (E) diagnostics are"
+-!!$    write(iulog,*)"computed at various points in the physics and dynamics loops to compute"
+-!!$    write(iulog,*)"energy tendencies (dE/dt) and check for consistency (e.g., is E of"
+-!!$    write(iulog,*)"state passed to physics computed using dycore state variables the same"
+-!!$    write(iulog,*)"E of the state in the beginning of physics computed using the physics"
+-!!$    write(iulog,*)"representation of the state)"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Energy stages in physics:"
+-!!$    write(iulog,*)"-------------------------"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"  xxBF: state passed to parameterizations, before energy fixer"
+-!!$    write(iulog,*)"  xxBP: after energy fixer, before parameterizations"
+-!!$    write(iulog,*)"  xxAP: after last phys_update in parameterizations and state "
+-!!$    write(iulog,*)"        saved for energy fixer"
+-!!$    write(iulog,*)"  xxAM: after dry mass adjustment"
+-!!$    write(iulog,*)"  history files saved off here"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"where xx='ph','dy' "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Suffix ph is CAM physics total energy"
+-!!$    write(iulog,*)"(eq. 111 in Lauritzen et al. 2022; 10.1029/2022MS003117)"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Suffix dy is dycore energy computed in CAM physics using"
+-!!$    write(iulog,*)"CAM physics state variables"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Energy stages in dynamics (specific to the SE dycore)"
+-!!$    write(iulog,*)"-----------------------------------------------------"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"suffix (d)"
+-!!$    write(iulog,*)"dED: state from end of previous dynamics (= pBF + time sampling)"
+-!!$    write(iulog,*)"   loop over vertical remapping and physics dribbling -------- (nsplit) -------"
+-!!$    write(iulog,*)"            (dribbling and remapping always done together)                    |"
+-!!$    write(iulog,*)"          dAF: state from previous remapping                                  |"
+-!!$    write(iulog,*)"          dBD: state after physics dribble, before dynamics                   |"
+-!!$    write(iulog,*)"          loop over vertical Lagrangian dynamics --------rsplit-------------  |"
+-!!$    write(iulog,*)"              dynamics here                                                |  |"
+-!!$    write(iulog,*)"              loop over hyperviscosity ----------hypervis_sub------------  |  |"
+-!!$    write(iulog,*)"                 dBH   state before hyperviscosity                      |  |  |"
+-!!$    write(iulog,*)"                 dCH   state after hyperviscosity                       |  |  |"
+-!!$    write(iulog,*)"                 dAH   state after hyperviscosity momentum heating      |  |  |"
+-!!$    write(iulog,*)"              end hyperviscosity loop -----------------------------------  |  |"
+-!!$    write(iulog,*)"              dBS   state before del2 sponge                            |  |  |"
+-!!$    write(iulog,*)"              dAS   state after del2+mom heating sponge                 |  |  |"
+-!!$    write(iulog,*)"          end of vertical Lagrangian dynamics loop -------------------------  |"
+-!!$    write(iulog,*)"      dAD  state after dynamics, before vertical remapping                    |"
+-!!$    write(iulog,*)"      dAR     state after vertical remapping                                  |"
+-!!$    write(iulog,*)"   end of remapping loop ------------------------------------------------------"
+-!!$    write(iulog,*)"dBF  state passed to parameterizations = state after last remapping            "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"FYI: all difference (diff) below are absolute normalized differences"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Consistency check 0:"
+-!!$    write(iulog,*)"--------------------"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"For energetic consistency we require that dE/dt [W/m^2] from energy "
+-!!$    write(iulog,*)"fixer and all parameterizations computed using physics E and"
+-!!$    write(iulog,*)"dycore in physics E are the same! Checking:"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)  "                                                        xx=ph   xx=dy  norm. diff."
+-!!$    write(iulog,*)  "                                                        -----   -----  -----------"
+-!!$    do i=1,4
+-!!$      diff = abs_diff(dEdt_efix_physE(i),dEdt_efix_dynE(i),pf=pf)
+-!!$      write(iulog,fmt)"dE/dt energy fixer          (xxBP-xxBF) ",str(i)," ",dEdt_efix_physE(i), " ", &
+-!!$                       dEdt_efix_dynE(i)," ",diff,pf
+-!!$      diff = abs_diff(dEdt_param_physE(i),dEdt_param_dynE(i),pf=pf)
+-!!$      write(iulog,fmt)"dE/dt all parameterizations (xxAP-xxBP) ",str(i)," ",dEdt_param_physE(i)," ", &
+-!!$                      dEdt_param_dynE(i)," ",diff,pf
+-!!$      write(iulog,*) " "
+-!!$      if (diff>eps) then
+-!!$        write(iulog,*)"FAIL"
+-!!$        call endrun(subname//"dE/dt's in physics inconsistent")
+-!!$      end if
+-!!$    end do
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"dE/dt from dry-mass adjustment will differ if dynamics and physics use"
+-!!$    write(iulog,*)"different energy definitions! Checking:"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)  "                                                        xx=ph   xx=dy  diff"
+-!!$    write(iulog,*)  "                                                        -----   -----  ----"
+-!!$    do i=1,4
+-!!$      diff = dEdt_dme_adjust_physE(i)-dEdt_dme_adjust_dynE(i)
+-!!$      write(iulog,fmt)"dE/dt dry mass adjustment   (xxAM-xxAP) ",str(i)," ",dEdt_dme_adjust_physE(i)," ", &
+-!!$                      dEdt_dme_adjust_dynE(i)," ",diff
+-!!$    end do
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)" "
+-!!$    !
+-!!$    ! these diagnostics only make sense time-step to time-step
+-!!$    !
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Some energy budget observations:"
+-!!$    write(iulog,*)"--------------------------------"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Note that total energy fixer fixes:"
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,*) "-dE/dt energy fixer(t=n) = dE/dt dry mass adjustment (t=n-1) +"
+-!!$    write(iulog,*) "                      dE/dt adiabatic dycore (t=n-1)         +"
+-!!$    write(iulog,*) "                      dE/dt physics-dynamics coupling errors (t=n-1)"
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,*) "(equation 23 in Lauritzen and Williamson (2019))"
+-!!$    write(iulog,*) " "
+-!!$
+-!!$    tmp = previous_dEdt_phys_dyn_coupl_err+previous_dEdt_adiabatic_dycore+previous_dEdt_dry_mass_adjust
+-!!$    diff = abs_diff(-dEdt_efix_dynE(1),tmp,pf)
+-!!$    if (.not.use_cslam) then
+-!!$      write(iulog,*) "Check if that is the case:", pf, diff
+-!!$      write(iulog,*) " "
+-!!$      if (abs(diff)>eps) then
+-!!$        write(iulog,*) "dE/dt energy fixer(t=n)                        = ",dEdt_efix_dynE(1)
+-!!$        write(iulog,*) "dE/dt dry mass adjustment (t=n-1)              = ",previous_dEdt_dry_mass_adjust
+-!!$        write(iulog,*) "dE/dt adiabatic dycore (t=n-1)                 = ",previous_dEdt_adiabatic_dycore
+-!!$        write(iulog,*) "dE/dt physics-dynamics coupling errors (t=n-1) = ",previous_dEdt_phys_dyn_coupl_err
+-!!$      end if
+-!!$    else
+-!!$      previous_dEdt_phys_dyn_coupl_err = dEdt_efix_dynE(1)+previous_dEdt_dry_mass_adjust+previous_dEdt_adiabatic_dycore
+-!!$      write(iulog,*) "dE/dt energy fixer(t=n)                        = ",dEdt_efix_dynE(1)
+-!!$      write(iulog,*) "dE/dt dry mass adjustment (t=n-1)              = ",previous_dEdt_dry_mass_adjust
+-!!$      write(iulog,*) "dE/dt adiabatic dycore (t=n-1)                 = ",previous_dEdt_adiabatic_dycore
+-!!$      write(iulog,*) "dE/dt physics-dynamics coupling errors (t=n-1) = ",previous_dEdt_phys_dyn_coupl_err
+-!!$      write(iulog,*) " "
+-!!$      write(iulog,*) "Note: when running CSLAM the physics-dynamics coupling error is diagnosed"
+-!!$      write(iulog,*) "      (using equation above) rather than explicitly computed"
+-!!$      write(iulog,*) " "
+-!!$      write(iulog,*) " "
+-!!$      write(iulog,*) "Physics-dynamics coupling errors include: "
+-!!$      write(iulog,*) " "
+-!!$      write(iulog,*) " -dE/dt adiabatic dycore is computed on GLL grid;"
+-!!$      write(iulog,*) " error in mapping to physics grid"
+-!!$      write(iulog,*) " -dE/dt physics tendencies mapped to GLL grid"
+-!!$      write(iulog,*) " (tracer tendencies mapped non-conservatively!)"
+-!!$      write(iulog,*) " -dE/dt dynamics state mapped to GLL grid"
+-!!$    end if
+-!!$    write(iulog,*) ""
+-!!$    if (.not.use_cslam) then
+-!!$      dEdt_dycore_phys = -dEdt_efix_dynE(1)-previous_dEdt_phys_dyn_coupl_err-previous_dEdt_dry_mass_adjust
+-!!$      write(iulog,*)               "Hence the dycore E dissipation estimated from energy fixer "
+-!!$      write(iulog,'(A39,F6.2,A6)') "based on previous time-step values is ",dEdt_dycore_phys," W/M^2"
+-!!$      write(iulog,*) " "
+-!!$    end if
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,*) "-------------------------------------------------------------------"
+-!!$    write(iulog,*) " Consistency check 1: state passed to physics same as end dynamics?"
+-!!$    write(iulog,*) "-------------------------------------------------------------------"
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,*) "Is globally integrated total energy of state at the end of dynamics (dBF)"
+-!!$    write(iulog,*) "and beginning of physics (using dynamics in physics energy; dyBF) the same?"
+-!!$    write(iulog,*) ""
+-!!$    if (.not.use_cslam) then
+-!!$      if (abs(E_dyBF(1))>eps) then
+-!!$        diff = abs_diff(E_dBF(1),E_dyBF(1))
+-!!$        if (abs(diff)<eps) then
+-!!$          write(iulog,'(A23,E8.3)')"yes. (dBF-dyBF)/dyBF =",diff
+-!!$        else
+-!!$          write(iulog,*)"Error in physics dynamics coupling!"
+-!!$          write(iulog,*)" "
+-!!$          do i=1,4
+-!!$            write(iulog,*) str(i),":"
+-!!$            write(iulog,*) "======"
+-!!$            diff = abs_diff(E_dBF(i),E_dyBF(i),pf=pf)
+-!!$            write(iulog,*) "diff, E_dBF, E_dyBF ",diff,E_dBF(i),E_dyBF(i)
+-!!$            write(iulog,*) " "
+-!!$          end do
+-!!$          call endrun(subname//"Error in physics dynamics coupling")
+-!!$        end if
+-!!$      end if
+-!!$    else
+-!!$      write(iulog,*)" "
+-!!$      write(iulog,*)"Since you are using a separate physics grid, the state in dynamics"
+-!!$      write(iulog,*)"will not be the same on the physics grid since it is"
+-!!$      write(iulog,*)"interpolated from the dynamics to the physics grid"
+-!!$      write(iulog,*)" "
+-!!$      do i=1,4
+-!!$        write(iulog,*) str(i),":"
+-!!$        write(iulog,*) "======"
+-!!$        diff = abs_diff(E_dBF(i),E_dyBF(i),pf=pf)
+-!!$        write(iulog,*) "diff, E_dBF, E_dyBF ",diff,E_dBF(i),E_dyBF(i)
+-!!$        write(iulog,*) " "
+-!!$      end do
+-!!$    end if
+-!!$
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"-------------------------------------------------------------------------"
+-!!$    write(iulog,*)" Consistency check 2: total energy increment in dynamics same as physics?"
+-!!$    write(iulog,*)"-------------------------------------------------------------------------"
+-!!$    write(iulog,*)" "
+-!!$    if (.not.use_cslam) then
+-!!$      previous_dEdt_phys_dyn_coupl_err = dEdt_phys_total_in_dyn(1)-dEdt_phys_total_dynE(1)
+-!!$      diff = abs_diff(dEdt_phys_total_dynE(1),dEdt_phys_total_in_dyn(1),pf=pf)
+-!!$      write(iulog,'(A40,E8.2,A7,A5)')" dE/dt physics-dynamics coupling errors       ",diff," W/M^2 ",pf
+-!!$      if (abs(diff)>eps) then
+-!!$        !
+-!!$        ! if errors print details
+-!!$        !
+-!!$        if (ftype==1) then
+-!!$          write(iulog,*) ""
+-!!$          write(iulog,*) " You are using ftype==1 so physics-dynamics coupling errors should be round-off!"
+-!!$          write(iulog,*) ""
+-!!$          write(iulog,*) " Because of failure provide detailed diagnostics below:"
+-!!$          write(iulog,*) ""
+-!!$        else
+-!!$          write(iulog,*) ""
+-!!$          write(iulog,*) " Since ftype<>1 there are physics dynamics coupling errors"
+-!!$          write(iulog,*) ""
+-!!$          write(iulog,*) " Break-down below:"
+-!!$          write(iulog,*) ""
+-!!$        end if
+-!!$
+-!!$        do i=1,4
+-!!$          write(iulog,*) str(i),":"
+-!!$          write(iulog,*) "======"
+-!!$          diff = abs_diff(dEdt_phys_total_dynE(i),dEdt_phys_total_in_dyn(i),pf=pf)
+-!!$          write(iulog,*) "dE/dt physics-dynamics coupling errors (diff) ",diff
+-!!$          write(iulog,*) "dE/dt physics total in dynamics (dBD-dAF)     ",dEdt_phys_total_in_dyn(i)
+-!!$          write(iulog,*) "dE/dt physics total in physics  (dyAM-dyBF)   ",dEdt_phys_total_dynE(i)
+-!!$          write(iulog,*) " "
+-!!$          write(iulog,*) "      physics total = parameterizations + efix + dry-mass adjustment"
+-!!$          write(iulog,*) " "
+-!!$        end do
+-!!$!   Temporarily disable endrun until energy bias for consistancy check 2 is better understood.
+-!!$!        if (ftype==1) then
+-!!$!          call endrun(subname//"Physics-dynamics coupling error. See atm.log")
+-!!$!        end if
+-!!$      end if
+-!!$    else
+-!!$      write(iulog,'(a47,F6.2,a6)')" dE/dt physics tendency in dynamics (dBD-dAF)   ",dEdt_phys_total_in_dyn(1)," W/M^2"
+-!!$      write(iulog,'(a47,F6.2,a6)')" dE/dt physics tendency in physics  (dyAM-dyBF) ",dEdt_phys_total_dynE(1)," W/M^2"
+-!!$      write(iulog,*)" "
+-!!$      write(iulog,*) " When runnig with a physics grid this consistency check does not make sense"
+-!!$      write(iulog,*) " since it is computed on the GLL grid whereas we enforce energy conservation"
+-!!$      write(iulog,*) " on the physics grid. To assess the errors of running dynamics on GLL"
+-!!$      write(iulog,*) " grid, tracers on CSLAM grid and physics on physics grid we use the energy"
+-!!$      write(iulog,*) " fixer check from above:"
+-!!$      write(iulog,*) " "
+-!!$      write(iulog,*) " dE/dt physics-dynamics coupling errors (t=n-1) =",previous_dEdt_phys_dyn_coupl_err
+-!!$      write(iulog,*) ""
+-!!$    end if
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"------------------------------------------------------------"
+-!!$    write(iulog,*)" SE dycore energy tendencies"
+-!!$    write(iulog,*)"------------------------------------------------------------"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,fmtf)"   dE/dt dycore                                  ",dEdt_dycore_dyn," W/M^2"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Adiabatic dynamics can be divided into quasi-horizontal and vertical remapping: "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,fmtf)"   dE/dt floating dynamics           (dAD-dBD)   ",dEdt_floating_dyn," W/M^2"
+-!!$    write(iulog,fmtf)"   dE/dt vertical remapping          (dAR-dAD)   ",dEdt_vert_remap," W/M^2"
+-!!$
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,*) "Breakdown of floating dynamics:"
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,fmtf)"   dE/dt hypervis del4               (dCH-dBH)   ",dEdt_del4,          " W/M^2"
+-!!$    write(iulog,fmtf)"   dE/dt hypervis frictional heating (dAH-dCH)   ",dEdt_del4_fric_heat," W/M^2"
+-!!$    write(iulog,fmtf)"   dE/dt hypervis del4 total         (dAH-dBH)   ",dEdt_del4_tot, " W/M^2"
+-!!$    write(iulog,fmtf)"   dE/dt hypervis sponge del2        (dAS-dBS)   ",dEdt_del2_sponge,   " W/M^2"
+-!!$    write(iulog,fmtf)"   dE/dt explicit diffusion total                ",dEdt_del2_del4_tot,    " W/M^2"
+-!!$    write(iulog,*) " "
+-!!$    write(iulog,fmtf)"   dE/dt residual (time-truncation errors,...)   ",dEdt_residual,      " W/M^2"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"------------------------------------------------------------"
+-!!$    write(iulog,*)"Tracer mass budgets"
+-!!$    write(iulog,*)"------------------------------------------------------------"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)"Below the physics-dynamics coupling error is computed as    "
+-!!$    write(iulog,*)"dMASS/dt physics tendency in dycore (dBD-dAF) minus"
+-!!$    write(iulog,*)"dMASS/dt total physics              (pAM-pBF)"
+-!!$    write(iulog,*)" "
+-!!$    write(iulog,*)" "
+-!!$    do m_cnst=1,thermo_budget_num_vars
+-!!$      if (thermo_budget_vars_massv(m_cnst)) then
+-!!$        write(iulog,*)thermo_budget_vars_descriptor(m_cnst)
+-!!$        write(iulog,*)"------------------------------"
+-!!$        call cam_budget_get_global('phBP-phBF',m_cnst,dMdt_efix)
+-!!$        call cam_budget_get_global('phAM-phAP',m_cnst,dMdt_dme_adjust)
+-!!$        call cam_budget_get_global('phAP-phBP',m_cnst,dMdt_parameterizations)
+-!!$        call cam_budget_get_global('phAM-phBF',m_cnst,dMdt_phys_total)
+-!!$        !
+-!!$        ! total energy fixer should not affect mass - checking
+-!!$        !
+-!!$        if (abs(dMdt_efix)>eps_mass) then
+-!!$          write(iulog,*) "dMASS/dt energy fixer        (pBP-pBF)           ",dMdt_efix," Pa/m^2/s"
+-!!$          write(iulog,*) "ERROR: Mass not conserved in energy fixer. ABORT"
+-!!$          call endrun(subname//"Mass not conserved in energy fixer. See atm.log")
+-!!$        endif
+-!!$        !
+-!!$        ! dry-mass adjustmnt should not affect mass - checking
+-!!$        !
+-!!$        if (abs(dMdt_dme_adjust)>eps_mass) then
+-!!$          write(iulog,*)"dMASS/dt dry mass adjustment (pAM-pAP) ",dMdt_dme_adjust," Pa/m^2/s"
+-!!$          write(iulog,*) "ERROR: Mass not conserved in dry mass adjustment. ABORT"
+-!!$          call endrun(subname//"Mass not conserved in dry mass adjustment. See atm.log")
+-!!$        end if
+-!!$        !
+-!!$        ! all of the mass-tendency should come from parameterization - checking
+-!!$        !
+-!!$        if (abs(dMdt_parameterizations-dMdt_phys_total)>eps_mass) then
+-!!$          write(iulog,*) "Error: dMASS/dt parameterizations (pAP-pBP) .ne. dMASS/dt physics total (pAM-pBF)"
+-!!$          write(iulog,*) "dMASS/dt parameterizations   (pAP-pBP) ",dMdt_parameterizations," Pa/m^2/s"
+-!!$          write(iulog,*) "dMASS/dt physics total       (pAM-pBF) ",dMdt_phys_total," Pa/m^2/s"
+-!!$          call endrun(subname//"mass change not only due to parameterizations. See atm.log")
+-!!$        end if
+-!!$        write(iulog,*)"  "
+-!!$        !
+-!!$        ! detailed mass budget in dynamical core
+-!!$        !
+-!!$        if (is_cam_budget('dAD').and.is_cam_budget('dBD').and.is_cam_budget('dAR').and.is_cam_budget('dCH')) then
+-!!$          call cam_budget_get_global('dAL-dBL',m_cnst,dMdt_floating_dyn)
+-!!$          call cam_budget_get_global('dAR-dAD',m_cnst,dMdt_vert_remap)
+-!!$          tmp  = dMdt_floating_dyn+dMdt_vert_remap
+-!!$          diff = abs_diff(tmp,0.0_r8,pf=pf)
+-!!$          write(iulog,fmtm)"   dMASS/dt total adiabatic dynamics             ",diff,pf
+-!!$          !
+-!!$          ! check for mass-conservation in the adiabatic dynamical core -
+-!!$          ! if not conserved provide detailed break-down
+-!!$          !
+-!!$          if (abs(diff)>eps_mass) then
+-!!$            write(iulog,*) "Error: mass non-conservation in dynamical core"
+-!!$            write(iulog,*) "(detailed budget below)"
+-!!$            write(iulog,*) " "
+-!!$            write(iulog,*)"dMASS/dt 2D dynamics            (dAL-dBL) ",dMdt_floating_dyn," Pa/m^2/s"
+-!!$            write(iulog,*)"dE/dt vertical remapping        (dAR-dAD) ",dMdt_vert_remap
+-!!$            write(iulog,*)" "
+-!!$            write(iulog,*)"Breakdown of 2D dynamics:"
+-!!$            write(iulog,*)" "
+-!!$            call cam_budget_get_global('dAH-dCH',m_cnst,dMdt_del4_fric_heat)
+-!!$            call cam_budget_get_global('dAH-dBH',m_cnst,dMdt_del4_tot)
+-!!$            write(iulog,*)"dMASS/dt hypervis               (dAH-dBH) ",dMdt_del4_tot," Pa/m^2/s"
+-!!$            write(iulog,*)"dMASS/dt frictional heating     (dAH-dCH) ",dMdt_del4_fric_heat," Pa/m^2/s"
+-!!$            dMdt_residual = dMdt_floating_dyn-dMdt_del4_tot
+-!!$            write(iulog,*)"dMASS/dt residual (time truncation errors)",dMdt_residual," Pa/m^2/s"
+-!!$          end if
+-!!$        end if
+-!!$        if (is_cam_budget('dBD').and.is_cam_budget('dAF')) then
+-!!$          !
+-!!$          ! check if mass change in physics is the same as dynamical core
+-!!$          !
+-!!$          call cam_budget_get_global('dBD-dAF',m_cnst,dMdt_phys_total_in_dyn)
+-!!$          dMdt_PDC = dMdt_phys_total-dMdt_phys_total_in_dyn
+-!!$          write(iulog,fmtm)"   Mass physics-dynamics coupling error          ",dMdt_PDC," Pa/m^2/s"
+-!!$          write(iulog,*)" "
+-!!$          if (abs(dMdt_PDC)>eps_mass) then
+-!!$            write(iulog,fmtm)"   dMASS/dt physics tendency in dycore (dBD-dAF) ",dMdt_phys_total_in_dyn," Pa/m^2/s"
+-!!$            write(iulog,fmtm)"   dMASS/dt total physics                        ",dMdt_phys_total," Pa/m^2/s"
+-!!$          end if
+-!!$        end if
+-!!$      end if
+-!!$    end do
+-!!$    !
+-!!$    ! save adiabatic dycore dE/dt and dry-mass adjustment to avoid samping error
+-!!$    !
+-!!$    previous_dEdt_adiabatic_dycore = dEdt_dycore_dyn
+-!!$    previous_dEdt_dry_mass_adjust  = dEdt_dme_adjust_dynE(1)
+-!!$  end if
++ ! Local variables
++ character(len=*), parameter :: subname = 'dycore_budget:print_budgets:'
++ !
++ ! physics energy tendencies
++ !
++ integer  :: idx(4)
++ real(r8) :: dEdt_param_physE(4)      ! dE/dt CAM physics using physics E formula (phAP-phBP)
++ real(r8) :: dEdt_param_dynE(4)       ! dE/dt CAM physics using dycore E (dyAP-dyBP)
++
++ real(r8) :: dEdt_efix_physE(4)       ! dE/dt energy fixer using physics E formula (phBP-phBF)
++ real(r8) :: dEdt_efix_dynE(4)        ! dE/dt energy fixer using dycore E formula (dyBP-dyBF)
++
++ real(r8) :: dEdt_dme_adjust_physE(4) ! dE/dt dry mass adjustment using physics E formula (phAM-phAP)
++ real(r8) :: dEdt_dme_adjust_dynE(4)  ! dE/dt dry mass adjustment using dycore E (dyAM-dyAP)
++
++ real(r8) :: dEdt_param_efix_physE(4) ! dE/dt CAM physics + energy fixer using physics E formula (phAP-phBF)
++ real(r8) :: dEdt_param_efix_dynE(4)  ! dE/dt CAM physics + energy fixer using dycore E formula (dyAP-dyBF)
++
++ real(r8) :: dEdt_phys_total_dynE(4)  ! dE/dt physics total using dycore E (dyAM-dyBF)
++                                      ! physics total = parameterizations + efix + dry-mass adjustment
++!!  !
++!!  ! SE dycore specific energy tendencies
++!!  !
++!!  real(r8) :: dEdt_phys_total_in_dyn(4) ! dEdt of physics total in dynamical core
++!!                                        ! physics total = parameterizations + efix + dry-mass adjustment
++!!  real(r8) :: dEdt_dycore_phys          ! dEdt dycore (estimated in physics)
++ !
++ ! mass budgets physics
++ !
++ real(r8) :: dMdt_efix                 ! mass tendency energy fixer
++ real(r8) :: dMdt_parameterizations    ! mass tendency physics paramterizations
++ real(r8) :: dMdt_dme_adjust           ! mass tendency dry-mass adjustment
++ real(r8) :: dMdt_phys_total           ! mass tendency physics total (energy fixer + parameterizations + dry-mass adjustment)
++    !
++!!  ! mass budgets dynamics
++!!  !
++!!  real(r8) :: dMdt_floating_dyn         ! mass tendency floating dynamics (dAL-dBL)
++!!  real(r8) :: dMdt_vert_remap           ! mass tendency vertical remapping (dAR-dAD)
++!!  real(r8) :: dMdt_del4_fric_heat       ! mass tendency del4 frictional heating (dAH-dCH)
++!!  real(r8) :: dMdt_del4_tot             ! mass tendency del4 + del4 frictional heating (dAH-dBH)
++!!  real(r8) :: dMdt_residual             ! mass tendency residual (time truncation errors)
++!!  real(r8) :: dMdt_phys_total_in_dyn    ! mass tendency physics total in dycore
++!!  real(r8) :: dMdt_PDC                  ! mass tendency physics-dynamics coupling
++!!  !
++!!  ! energy budgets dynamics
++!!  !
++!!  real(r8) :: dEdt_floating_dyn         ! dE/dt floating dynamics (dAL-dBL)
++!!  real(r8) :: dEdt_vert_remap           ! dE/dt vertical remapping (dAR-dAD)
++!!  real(r8) :: dEdt_del4                 ! dE/dt del4 (dCH-dBH)
++!!  real(r8) :: dEdt_del4_fric_heat       ! dE/dt del4 frictional heating (dAH-dCH)
++!!  real(r8) :: dEdt_del4_tot             ! dE/dt del4 + del4 fricitional heating (dAH-dBH)
++!!  real(r8) :: dEdt_del2_sponge          ! dE/dt del2 sponge (dAS-dBS)
++!!  real(r8) :: dEdt_del2_del4_tot        ! dE/dt explicit diffusion total
++!!  real(r8) :: dEdt_residual             ! dE/dt residual (dEdt_floating_dyn-dEdt_del2_del4_tot)
++!!  real(r8) :: dEdt_dycore_dyn           ! dE/dt adiabatic dynamical core (calculated in dycore)
++!!  !
++!!  ! physics-dynamics coupling variables
++!!  !
++!!  real(r8) :: E_dBF(4)                  ! E of dynamics state at the end of dycore integration (on dycore deomposition)
++ real(r8) :: E_dyBF(4)                 ! E of physics state using dycore E
++!!
++!!
++ real(r8) :: diff, tmp                 ! dummy variables
++ integer  :: m_cnst, i
++ character(LEN=*), parameter :: fmt  = "(a40,a15,a1,F6.2,a1,F6.2,a1,E10.2,a5)"
++ character(LEN=*), parameter :: fmtf = "(a48,F8.4,a6)"
++ character(LEN=*), parameter :: fmtm = "(a48,E8.2,a9)"
++ character(LEN=15)           :: str(4)
++ character(LEN=5)            :: pf     ! pass or fail identifier
++ !--------------------------------------------------------------------------------------
++
++ if (masterproc .and. thermo_budget_history .and. hstwr(thermo_budget_histfile_num)) then
++   idx(1) = teidx !total energy index
++   idx(2) = seidx !enthaly index
++   idx(3) = keidx !kinetic energy index
++   idx(4) = poidx !surface potential energy index
++   str(1) = "(total        )"
++   str(2) = "(enthalpy     )"
++   str(3) = "(kinetic      )"
++   str(4) = "(srf potential)"
++   do i=1,4
++     !
++     ! CAM physics energy tendencies
++     !
++     call cam_budget_get_global('phAP-phBP',idx(i),dEdt_param_physE(i))
++     call cam_budget_get_global('phBP-phBF',idx(i),dEdt_efix_physE(i))
++     call cam_budget_get_global('phAM-phAP',idx(i),dEdt_dme_adjust_physE(i))
++     call cam_budget_get_global('phAP-phBF',idx(i),dEdt_param_efix_physE(i))
++     !
++     ! CAM physics energy tendencies using dycore energy formula scaling
++     ! temperature tendencies for consistency with CAM physics
++     !
++     call cam_budget_get_global('dyAP-dyBP',idx(i),dEdt_param_dynE(i))
++     call cam_budget_get_global('dyBP-dyBF',idx(i),dEdt_efix_dynE(i))
++     call cam_budget_get_global('dyAM-dyAP',idx(i),dEdt_dme_adjust_dynE(i))
++     call cam_budget_get_global('dyAP-dyBF',idx(i),dEdt_param_efix_dynE(i))
++     call cam_budget_get_global('dyAM-dyBF',idx(i),dEdt_phys_total_dynE(i))
++     call cam_budget_get_global('dyBF'     ,idx(i),E_dyBF(i))!state beginning physics
++     !
++     ! CAM physics energy tendencies in dynamical core
++     !
++     !call cam_budget_get_global('dBD-dAF',idx(i),dEdt_phys_total_in_dyn(i))
++     !call cam_budget_get_global('dBF'    ,idx(i),E_dBF(i))  !state passed to physics
++   end do
++!!
++!!    call cam_budget_get_global('dAL-dBL',teidx,dEdt_floating_dyn)
++!!    call cam_budget_get_global('dAR-dAD',teidx,dEdt_vert_remap)
++!!    dEdt_dycore_dyn = dEdt_floating_dyn+dEdt_vert_remap
++!!
++!!    call cam_budget_get_global('dCH-dBH',teidx,dEdt_del4)
++!!    call cam_budget_get_global('dAH-dCH',teidx,dEdt_del4_fric_heat)
++!!    call cam_budget_get_global('dAH-dBH',teidx,dEdt_del4_tot)
++!!    call cam_budget_get_global('dAS-dBS',teidx,dEdt_del2_sponge)
++!!    dEdt_del2_del4_tot      = dEdt_del4_tot+dEdt_del2_sponge
++!!    dEdt_residual           = dEdt_floating_dyn-dEdt_del2_del4_tot
++!!
++   write(iulog,*)" "
++   write(iulog,*)"======================================================================"
++   write(iulog,*)"Total energy diagnostics introduced in Lauritzen and Williamson (2019)"
++   write(iulog,*)"(DOI:10.1029/2018MS001549)"
++   write(iulog,*)"======================================================================"
++   write(iulog,*)" "
++   write(iulog,*)"Globally and vertically integrated total energy (E) diagnostics are"
++   write(iulog,*)"computed at various points in the physics and dynamics loops to compute"
++   write(iulog,*)"energy tendencies (dE/dt) and check for consistency (e.g., is E of"
++   write(iulog,*)"state passed to physics computed using dycore state variables the same"
++   write(iulog,*)"E of the state in the beginning of physics computed using the physics"
++   write(iulog,*)"representation of the state)"
++   write(iulog,*)" "
++   write(iulog,*)"Energy stages in physics:"
++   write(iulog,*)"-------------------------"
++   write(iulog,*)" "
++   write(iulog,*)"  xxBF: state passed to parameterizations, before energy fixer"
++   write(iulog,*)"  xxBP: after energy fixer, before parameterizations"
++   write(iulog,*)"  xxAP: after last phys_update in parameterizations and state "
++   write(iulog,*)"        saved for energy fixer"
++   write(iulog,*)"  xxAM: after dry mass adjustment"
++   write(iulog,*)"  history files saved off here"
++   write(iulog,*)" "
++   write(iulog,*)"where xx='ph','dy' "
++   write(iulog,*)" "
++   write(iulog,*)"Suffix ph is CAM physics total energy"
++   write(iulog,*)"(eq. 111 in Lauritzen et al. 2022; 10.1029/2022MS003117)"
++   write(iulog,*)" "
++   write(iulog,*)"Suffix dy is dycore energy computed in CAM physics using"
++   write(iulog,*)"CAM physics state variables"
++   write(iulog,*)" "
++   write(iulog,*)" "
++!!    write(iulog,*)"Energy stages in dynamics (specific to the SE dycore)"
++!!    write(iulog,*)"-----------------------------------------------------"
++!!    write(iulog,*)" "
++!!    write(iulog,*)"suffix (d)"
++!!    write(iulog,*)"dED: state from end of previous dynamics (= pBF + time sampling)"
++!!    write(iulog,*)"   loop over vertical remapping and physics dribbling -------- (nsplit) -------"
++!!    write(iulog,*)"            (dribbling and remapping always done together)                    |"
++!!    write(iulog,*)"          dAF: state from previous remapping                                  |"
++!!    write(iulog,*)"          dBD: state after physics dribble, before dynamics                   |"
++!!    write(iulog,*)"          loop over vertical Lagrangian dynamics --------rsplit-------------  |"
++!!    write(iulog,*)"              dynamics here                                                |  |"
++!!    write(iulog,*)"              loop over hyperviscosity ----------hypervis_sub------------  |  |"
++!!    write(iulog,*)"                 dBH   state before hyperviscosity                      |  |  |"
++!!    write(iulog,*)"                 dCH   state after hyperviscosity                       |  |  |"
++!!    write(iulog,*)"                 dAH   state after hyperviscosity momentum heating      |  |  |"
++!!    write(iulog,*)"              end hyperviscosity loop -----------------------------------  |  |"
++!!    write(iulog,*)"              dBS   state before del2 sponge                            |  |  |"
++!!    write(iulog,*)"              dAS   state after del2+mom heating sponge                 |  |  |"
++!!    write(iulog,*)"          end of vertical Lagrangian dynamics loop -------------------------  |"
++!!    write(iulog,*)"      dAD  state after dynamics, before vertical remapping                    |"
++!!    write(iulog,*)"      dAR     state after vertical remapping                                  |"
++!!    write(iulog,*)"   end of remapping loop ------------------------------------------------------"
++!!    write(iulog,*)"dBF  state passed to parameterizations = state after last remapping            "
++!!    write(iulog,*)" "
++!!    write(iulog,*)" "
++   write(iulog,*)"FYI: all difference (diff) below are absolute normalized differences"
++   write(iulog,*)" "
++   write(iulog,*)"Consistency check 0:"
++   write(iulog,*)"--------------------"
++   write(iulog,*)" "
++   write(iulog,*)"For energetic consistency we require that dE/dt [W/m^2] from energy "
++   write(iulog,*)"fixer and all parameterizations computed using physics E and"
++   write(iulog,*)"dycore in physics E are the same! Checking:"
++   write(iulog,*)" "
++   write(iulog,*)  "                                                        xx=ph   xx=dy  norm. diff."
++   write(iulog,*)  "                                                        -----   -----  -----------"
++   do i=1,4
++     diff = abs_diff(dEdt_efix_physE(i),dEdt_efix_dynE(i),pf=pf)
++     write(iulog,fmt)"dE/dt energy fixer          (xxBP-xxBF) ",str(i)," ",dEdt_efix_physE(i), " ", &
++                      dEdt_efix_dynE(i)," ",diff,pf
++     diff = abs_diff(dEdt_param_physE(i),dEdt_param_dynE(i),pf=pf)
++     write(iulog,fmt)"dE/dt all parameterizations (xxAP-xxBP) ",str(i)," ",dEdt_param_physE(i)," ", &
++                     dEdt_param_dynE(i)," ",diff,pf
++     write(iulog,*) " "
++     if (diff>eps) then
++       write(iulog,*)"FAIL"
++       call endrun(subname//"dE/dt's in physics inconsistent")
++     end if
++   end do
++   write(iulog,*)" "
++   write(iulog,*)" "
++   write(iulog,*)"dE/dt from dry-mass adjustment will differ if dynamics and physics use"
++   write(iulog,*)"different energy definitions! Checking:"
++   write(iulog,*)" "
++   write(iulog,*)  "                                                        xx=ph   xx=dy  diff"
++   write(iulog,*)  "                                                        -----   -----  ----"
++   do i=1,4
++     diff = dEdt_dme_adjust_physE(i)-dEdt_dme_adjust_dynE(i)
++     write(iulog,fmt)"dE/dt dry mass adjustment   (xxAM-xxAP) ",str(i)," ",dEdt_dme_adjust_physE(i)," ", &
++                     dEdt_dme_adjust_dynE(i)," ",diff
++   end do
++   write(iulog,*)" "
++   write(iulog,*)" "
++!!    !
++!!    ! these diagnostics only make sense time-step to time-step
++!!    !
++!!    write(iulog,*)" "
++!!    write(iulog,*)"Some energy budget observations:"
++!!    write(iulog,*)"--------------------------------"
++!!    write(iulog,*)" "
++!!    write(iulog,*)"Note that total energy fixer fixes:"
++!!    write(iulog,*) " "
++!!    write(iulog,*) "-dE/dt energy fixer(t=n) = dE/dt dry mass adjustment (t=n-1) +"
++!!    write(iulog,*) "                      dE/dt adiabatic dycore (t=n-1)         +"
++!!    write(iulog,*) "                      dE/dt physics-dynamics coupling errors (t=n-1)"
++!!    write(iulog,*) " "
++!!    write(iulog,*) "(equation 23 in Lauritzen and Williamson (2019))"
++!!    write(iulog,*) " "
++!!
++!!    tmp = previous_dEdt_phys_dyn_coupl_err+previous_dEdt_adiabatic_dycore+previous_dEdt_dry_mass_adjust
++!!    diff = abs_diff(-dEdt_efix_dynE(1),tmp,pf)
++!!    if (.not.use_cslam) then
++!!      write(iulog,*) "Check if that is the case:", pf, diff
++!!      write(iulog,*) " "
++!!      if (abs(diff)>eps) then
++!!        write(iulog,*) "dE/dt energy fixer(t=n)                        = ",dEdt_efix_dynE(1)
++!!        write(iulog,*) "dE/dt dry mass adjustment (t=n-1)              = ",previous_dEdt_dry_mass_adjust
++!!        write(iulog,*) "dE/dt adiabatic dycore (t=n-1)                 = ",previous_dEdt_adiabatic_dycore
++!!        write(iulog,*) "dE/dt physics-dynamics coupling errors (t=n-1) = ",previous_dEdt_phys_dyn_coupl_err
++!!      end if
++!!    else
++!!      previous_dEdt_phys_dyn_coupl_err = dEdt_efix_dynE(1)+previous_dEdt_dry_mass_adjust+previous_dEdt_adiabatic_dycore
++!!      write(iulog,*) "dE/dt energy fixer(t=n)                        = ",dEdt_efix_dynE(1)
++!!      write(iulog,*) "dE/dt dry mass adjustment (t=n-1)              = ",previous_dEdt_dry_mass_adjust
++!!      write(iulog,*) "dE/dt adiabatic dycore (t=n-1)                 = ",previous_dEdt_adiabatic_dycore
++!!      write(iulog,*) "dE/dt physics-dynamics coupling errors (t=n-1) = ",previous_dEdt_phys_dyn_coupl_err
++!!      write(iulog,*) " "
++!!      write(iulog,*) "Note: when running CSLAM the physics-dynamics coupling error is diagnosed"
++!!      write(iulog,*) "      (using equation above) rather than explicitly computed"
++!!      write(iulog,*) " "
++!!      write(iulog,*) " "
++!!      write(iulog,*) "Physics-dynamics coupling errors include: "
++!!      write(iulog,*) " "
++!!      write(iulog,*) " -dE/dt adiabatic dycore is computed on GLL grid;"
++!!      write(iulog,*) " error in mapping to physics grid"
++!!      write(iulog,*) " -dE/dt physics tendencies mapped to GLL grid"
++!!      write(iulog,*) " (tracer tendencies mapped non-conservatively!)"
++!!      write(iulog,*) " -dE/dt dynamics state mapped to GLL grid"
++!!    end if
++!!    write(iulog,*) ""
++!!    if (.not.use_cslam) then
++!!      dEdt_dycore_phys = -dEdt_efix_dynE(1)-previous_dEdt_phys_dyn_coupl_err-previous_dEdt_dry_mass_adjust
++!!      write(iulog,*)               "Hence the dycore E dissipation estimated from energy fixer "
++!!      write(iulog,'(A39,F6.2,A6)') "based on previous time-step values is ",dEdt_dycore_phys," W/M^2"
++!!      write(iulog,*) " "
++!!    end if
++!!    write(iulog,*) " "
++!!    write(iulog,*) "-------------------------------------------------------------------"
++!!    write(iulog,*) " Consistency check 1: state passed to physics same as end dynamics?"
++!!    write(iulog,*) "-------------------------------------------------------------------"
++!!    write(iulog,*) " "
++!!    write(iulog,*) "Is globally integrated total energy of state at the end of dynamics (dBF)"
++!!    write(iulog,*) "and beginning of physics (using dynamics in physics energy; dyBF) the same?"
++!!    write(iulog,*) ""
++!!    if (.not.use_cslam) then
++!!      if (abs(E_dyBF(1))>eps) then
++!!        diff = abs_diff(E_dBF(1),E_dyBF(1))
++!!        if (abs(diff)<eps) then
++!!          write(iulog,'(A23,E8.3)')"yes. (dBF-dyBF)/dyBF =",diff
++!!        else
++!!          write(iulog,*)"Error in physics dynamics coupling!"
++!!          write(iulog,*)" "
++!!          do i=1,4
++!!            write(iulog,*) str(i),":"
++!!            write(iulog,*) "======"
++!!            diff = abs_diff(E_dBF(i),E_dyBF(i),pf=pf)
++!!            write(iulog,*) "diff, E_dBF, E_dyBF ",diff,E_dBF(i),E_dyBF(i)
++!!            write(iulog,*) " "
++!!          end do
++!!          call endrun(subname//"Error in physics dynamics coupling")
++!!        end if
++!!      end if
++!!    else
++!!      write(iulog,*)" "
++!!      write(iulog,*)"Since you are using a separate physics grid, the state in dynamics"
++!!      write(iulog,*)"will not be the same on the physics grid since it is"
++!!      write(iulog,*)"interpolated from the dynamics to the physics grid"
++!!      write(iulog,*)" "
++!!      do i=1,4
++!!        write(iulog,*) str(i),":"
++!!        write(iulog,*) "======"
++!!        diff = abs_diff(E_dBF(i),E_dyBF(i),pf=pf)
++!!        write(iulog,*) "diff, E_dBF, E_dyBF ",diff,E_dBF(i),E_dyBF(i)
++!!        write(iulog,*) " "
++!!      end do
++!!    end if
++!!
++!!    write(iulog,*)" "
++!!    write(iulog,*)"-------------------------------------------------------------------------"
++!!    write(iulog,*)" Consistency check 2: total energy increment in dynamics same as physics?"
++!!    write(iulog,*)"-------------------------------------------------------------------------"
++!!    write(iulog,*)" "
++!!    if (.not.use_cslam) then
++!!      previous_dEdt_phys_dyn_coupl_err = dEdt_phys_total_in_dyn(1)-dEdt_phys_total_dynE(1)
++!!      diff = abs_diff(dEdt_phys_total_dynE(1),dEdt_phys_total_in_dyn(1),pf=pf)
++!!      write(iulog,'(A40,E8.2,A7,A5)')" dE/dt physics-dynamics coupling errors       ",diff," W/M^2 ",pf
++!!      if (abs(diff)>eps) then
++!!        !
++!!        ! if errors print details
++!!        !
++!!        if (ftype==1) then
++!!          write(iulog,*) ""
++!!          write(iulog,*) " You are using ftype==1 so physics-dynamics coupling errors should be round-off!"
++!!          write(iulog,*) ""
++!!          write(iulog,*) " Because of failure provide detailed diagnostics below:"
++!!          write(iulog,*) ""
++!!        else
++!!          write(iulog,*) ""
++!!          write(iulog,*) " Since ftype<>1 there are physics dynamics coupling errors"
++!!          write(iulog,*) ""
++!!          write(iulog,*) " Break-down below:"
++!!          write(iulog,*) ""
++!!        end if
++!!
++!!        do i=1,4
++!!          write(iulog,*) str(i),":"
++!!          write(iulog,*) "======"
++!!          diff = abs_diff(dEdt_phys_total_dynE(i),dEdt_phys_total_in_dyn(i),pf=pf)
++!!          write(iulog,*) "dE/dt physics-dynamics coupling errors (diff) ",diff
++!!          write(iulog,*) "dE/dt physics total in dynamics (dBD-dAF)     ",dEdt_phys_total_in_dyn(i)
++!!          write(iulog,*) "dE/dt physics total in physics  (dyAM-dyBF)   ",dEdt_phys_total_dynE(i)
++!!          write(iulog,*) " "
++!!          write(iulog,*) "      physics total = parameterizations + efix + dry-mass adjustment"
++!!          write(iulog,*) " "
++!!        end do
++!!!   Temporarily disable endrun until energy bias for consistancy check 2 is better understood.
++!!!        if (ftype==1) then
++!!!          call endrun(subname//"Physics-dynamics coupling error. See atm.log")
++!!!        end if
++!!      end if
++!!    else
++!!      write(iulog,'(a47,F6.2,a6)')" dE/dt physics tendency in dynamics (dBD-dAF)   ",dEdt_phys_total_in_dyn(1)," W/M^2"
++!!      write(iulog,'(a47,F6.2,a6)')" dE/dt physics tendency in physics  (dyAM-dyBF) ",dEdt_phys_total_dynE(1)," W/M^2"
++!!      write(iulog,*)" "
++!!      write(iulog,*) " When running with a physics grid this consistency check does not make sense"
++!!      write(iulog,*) " since it is computed on the GLL grid whereas we enforce energy conservation"
++!!      write(iulog,*) " on the physics grid. To assess the errors of running dynamics on GLL"
++!!      write(iulog,*) " grid, tracers on CSLAM grid and physics on physics grid we use the energy"
++!!      write(iulog,*) " fixer check from above:"
++!!      write(iulog,*) " "
++!!      write(iulog,*) " dE/dt physics-dynamics coupling errors (t=n-1) =",previous_dEdt_phys_dyn_coupl_err
++!!      write(iulog,*) ""
++!!    end if
++!!    write(iulog,*)" "
++!!    write(iulog,*)"------------------------------------------------------------"
++!!    write(iulog,*)" SE dycore energy tendencies"
++!!    write(iulog,*)"------------------------------------------------------------"
++!!    write(iulog,*)" "
++!!    write(iulog,fmtf)"   dE/dt dycore                                  ",dEdt_dycore_dyn," W/M^2"
++!!    write(iulog,*)" "
++!!    write(iulog,*)"Adiabatic dynamics can be divided into quasi-horizontal and vertical remapping: "
++!!    write(iulog,*)" "
++!!    write(iulog,fmtf)"   dE/dt floating dynamics           (dAD-dBD)   ",dEdt_floating_dyn," W/M^2"
++!!    write(iulog,fmtf)"   dE/dt vertical remapping          (dAR-dAD)   ",dEdt_vert_remap," W/M^2"
++!!
++!!    write(iulog,*) " "
++!!    write(iulog,*) "Breakdown of floating dynamics:"
++!!    write(iulog,*) " "
++!!    write(iulog,fmtf)"   dE/dt hypervis del4               (dCH-dBH)   ",dEdt_del4,          " W/M^2"
++!!    write(iulog,fmtf)"   dE/dt hypervis frictional heating (dAH-dCH)   ",dEdt_del4_fric_heat," W/M^2"
++!!    write(iulog,fmtf)"   dE/dt hypervis del4 total         (dAH-dBH)   ",dEdt_del4_tot, " W/M^2"
++!!    write(iulog,fmtf)"   dE/dt hypervis sponge del2        (dAS-dBS)   ",dEdt_del2_sponge,   " W/M^2"
++!!    write(iulog,fmtf)"   dE/dt explicit diffusion total                ",dEdt_del2_del4_tot,    " W/M^2"
++!!    write(iulog,*) " "
++!!    write(iulog,fmtf)"   dE/dt residual (time-truncation errors,...)   ",dEdt_residual,      " W/M^2"
++!!    write(iulog,*)" "
++!!    write(iulog,*)" "
++   write(iulog,*)"------------------------------------------------------------"
++   write(iulog,*)"Tracer mass budgets"
++   write(iulog,*)"------------------------------------------------------------"
++   write(iulog,*)" "
++!!    write(iulog,*)"Below the physics-dynamics coupling error is computed as    "
++!!    write(iulog,*)"dMASS/dt physics tendency in dycore (dBD-dAF) minus"
++!!    write(iulog,*)"dMASS/dt total physics              (pAM-pBF)"
++   write(iulog,*)" "
++   write(iulog,*)" "
++   do m_cnst=1,thermo_budget_num_vars
++     if (thermo_budget_vars_massv(m_cnst)) then
++      if ((thermo_budget_vars(m_cnst) .eq. 'WL') .or. (thermo_budget_vars(m_cnst) .eq. 'WI')) then
++         if(thermodynamic_active_species_liq_num .eq. 0 ) then
++           write(iulog,*) 'No active liquid species, skipping WL diagnostics'
++           cycle
++         else if (thermodynamic_active_species_ice_num .eq. 0) then
++           write(iulog,*) 'No active ice species, skipping WI diagnostics'
++           cycle
++         end if
++      end if
++       write(iulog,*) thermo_budget_vars_descriptor(m_cnst)
++       write(iulog,*) "------------------------------"
++       call cam_budget_get_global('phBP-phBF',m_cnst,dMdt_efix)
++       call cam_budget_get_global('phAM-phAP',m_cnst,dMdt_dme_adjust)
++       call cam_budget_get_global('phAP-phBP',m_cnst,dMdt_parameterizations)
++       call cam_budget_get_global('phAM-phBF',m_cnst,dMdt_phys_total)
++       !
++       ! total energy fixer should not affect mass - checking
++       !
++       if (abs(dMdt_efix)>eps_mass) then
++         write(iulog,*) "dMASS/dt energy fixer        (pBP-pBF)           ",dMdt_efix," Pa/m^2/s"
++         write(iulog,*) "ERROR: Mass not conserved in energy fixer. ABORT"
++         call endrun(subname//"Mass not conserved in energy fixer. See atm.log")
++       endif
++       !
++       ! dry-mass adjustmnt should not affect mass - checking
++       !
++       if (abs(dMdt_dme_adjust)>eps_mass) then
++         write(iulog,*)"dMASS/dt dry mass adjustment (pAM-pAP) ",dMdt_dme_adjust," Pa/m^2/s"
++         write(iulog,*) "ERROR: Mass not conserved in dry mass adjustment. ABORT"
++         call endrun(subname//"Mass not conserved in dry mass adjustment. See atm.log")
++       end if
++       !
++       ! all of the mass-tendency should come from parameterization - checking
++       !
++       if (abs(dMdt_parameterizations-dMdt_phys_total)>eps_mass) then
++         write(iulog,*) "Error: dMASS/dt parameterizations (pAP-pBP) .ne. dMASS/dt physics total (pAM-pBF)"
++         write(iulog,*) "dMASS/dt parameterizations   (pAP-pBP) ",dMdt_parameterizations," Pa/m^2/s"
++         write(iulog,*) "dMASS/dt physics total       (pAM-pBF) ",dMdt_phys_total," Pa/m^2/s"
++         call endrun(subname//"mass change not only due to parameterizations. See atm.log")
++       end if
++       write(iulog,*)"  "
++!!        !
++!!        ! detailed mass budget in dynamical core
++!!        !
++!!        if (is_cam_budget('dAD').and.is_cam_budget('dBD').and.is_cam_budget('dAR').and.is_cam_budget('dCH')) then
++!!          call cam_budget_get_global('dAL-dBL',m_cnst,dMdt_floating_dyn)
++!!          call cam_budget_get_global('dAR-dAD',m_cnst,dMdt_vert_remap)
++!!          tmp  = dMdt_floating_dyn+dMdt_vert_remap
++!!          diff = abs_diff(tmp,0.0_r8,pf=pf)
++!!          write(iulog,fmtm)"   dMASS/dt total adiabatic dynamics             ",diff,pf
++!!          !
++!!          ! check for mass-conservation in the adiabatic dynamical core -
++!!          ! if not conserved provide detailed break-down
++!!          !
++!!          if (abs(diff)>eps_mass) then
++!!            write(iulog,*) "Error: mass non-conservation in dynamical core"
++!!            write(iulog,*) "(detailed budget below)"
++!!            write(iulog,*) " "
++!!            write(iulog,*)"dMASS/dt 2D dynamics            (dAL-dBL) ",dMdt_floating_dyn," Pa/m^2/s"
++!!            write(iulog,*)"dE/dt vertical remapping        (dAR-dAD) ",dMdt_vert_remap
++!!            write(iulog,*)" "
++!!            write(iulog,*)"Breakdown of 2D dynamics:"
++!!            write(iulog,*)" "
++!!            call cam_budget_get_global('dAH-dCH',m_cnst,dMdt_del4_fric_heat)
++!!            call cam_budget_get_global('dAH-dBH',m_cnst,dMdt_del4_tot)
++!!            write(iulog,*)"dMASS/dt hypervis               (dAH-dBH) ",dMdt_del4_tot," Pa/m^2/s"
++!!            write(iulog,*)"dMASS/dt frictional heating     (dAH-dCH) ",dMdt_del4_fric_heat," Pa/m^2/s"
++!!            dMdt_residual = dMdt_floating_dyn-dMdt_del4_tot
++!!            write(iulog,*)"dMASS/dt residual (time truncation errors)",dMdt_residual," Pa/m^2/s"
++!!          end if
++!!        end if
++!!        if (is_cam_budget('dBD').and.is_cam_budget('dAF')) then
++!!          !
++!!          ! check if mass change in physics is the same as dynamical core
++!!          !
++!!          call cam_budget_get_global('dBD-dAF',m_cnst,dMdt_phys_total_in_dyn)
++!!          dMdt_PDC = dMdt_phys_total-dMdt_phys_total_in_dyn
++!!          write(iulog,fmtm)"   Mass physics-dynamics coupling error          ",dMdt_PDC," Pa/m^2/s"
++!!          write(iulog,*)" "
++!!          if (abs(dMdt_PDC)>eps_mass) then
++!!            write(iulog,fmtm)"   dMASS/dt physics tendency in dycore (dBD-dAF) ",dMdt_phys_total_in_dyn," Pa/m^2/s"
++!!            write(iulog,fmtm)"   dMASS/dt total physics                        ",dMdt_phys_total," Pa/m^2/s"
++!!          end if
++!!        end if
++     end if
++   end do
++   !
++   ! save adiabatic dycore dE/dt and dry-mass adjustment to avoid samping error
++   !
++!!    previous_dEdt_adiabatic_dycore = dEdt_dycore_dyn
++   previous_dEdt_dry_mass_adjust  = dEdt_dme_adjust_dynE(1)
++ end if
+ end subroutine print_budget
+ !=========================================================================================
+-!!$function abs_diff(a,b,pf)
+-!!$  real(r8),                   intent(in) :: a,b
+-!!$  character(LEN=5), optional, intent(out):: pf
+-!!$  real(r8)                               :: abs_diff
+-!!$  if (abs(b)>eps) then
+-!!$    abs_diff = abs((b-a)/b)
+-!!$  else
+-!!$    abs_diff = abs(b-a)
+-!!$  end if
+-!!$  If (present(pf)) then
+-!!$    if (abs_diff>eps) then
+-!!$      pf = ' FAIL'
+-!!$    else
+-!!$      pf = ' PASS'
+-!!$    end if
+-!!$  end if
+-!!$end function abs_diff
++function abs_diff(a,b,pf)
++ real(r8),                   intent(in) :: a,b
++ character(LEN=5), optional, intent(out):: pf
++ real(r8)                               :: abs_diff
++ if (abs(b)>eps) then
++   abs_diff = abs((b-a)/b)
++ else
++   abs_diff = abs(b-a)
++ end if
++ if (present(pf)) then
++   if (abs_diff>eps) then
++     pf = ' FAIL'
++   else
++     pf = ' PASS'
++   end if
++ end if
++end function abs_diff
+ end module dycore_budget
+diff --git a/src/physics/cam/check_energy.F90 b/src/physics/cam/check_energy.F90
+index 07f506e..329c4ff 100644
+--- a/src/physics/cam/check_energy.F90
++++ b/src/physics/cam/check_energy.F90
+@@ -197,6 +197,7 @@ end subroutine check_energy_readnl
+     use cam_history,     only: outfld
+     use dyn_tests_utils, only: vc_physics
+     use cam_thermo_formula, only: ENERGY_FORMULA_DYCORE_SE, ENERGY_FORMULA_DYCORE_MPAS
++    use dycore,          only: dycore_is
+ 
+     use cam_abortutils,  only: endrun
+     use cam_history_support, only: max_fieldname_len
+@@ -246,6 +247,11 @@ end subroutine check_energy_readnl
+     ! by get_hydrostatic_energy.
+     if (present(vc)) then
+       vc_loc = vc
++      ! SENH: every dycore-energy diagnostic (callers pass vc=vc_dycore) uses the SE
++      ! formula with cp_or_cv_dycore = cpd*R*/Rd (HOMME's constant-kappa enthalpy), as in
++      ! check_energy_timestep_init and check_energy_cam_chng. vc_dycore equals vc_physics
++      ! for SENH, so the presence of vc is what identifies a dycore-energy call.
++      if (dycore_is('SENH')) vc_loc = ENERGY_FORMULA_DYCORE_SE
+     else
+       vc_loc = vc_physics
+     end if
+@@ -278,7 +284,7 @@ end subroutine check_energy_readnl
+     call cnst_get_ind('TT_LW' , ixtt    , abort=.false.)
+     tt    = 0._r8
+     if (ixtt > 1) then
+-      if (name_out(ttidx) == 'TT_pAM'.or.name_out(ttidx) == 'TT_zAM') then
++      if (name_out(ttidx) == 'TT_phAM'.or.name_out(ttidx) == 'TT_dyAM') then
+         !
+         ! after dme_adjust mixing ratios are all wet
+         !
+@@ -434,6 +440,7 @@ end subroutine check_energy_readnl
+     use time_manager,    only: is_first_step
+     use physconst,       only: cpair, rair
+     use air_composition, only: cpairv, cp_or_cv_dycore
++    use dycore,          only: dycore_is
+ 
+     ! CCPP-ized subroutine
+     use check_energy_chng, only: check_energy_chng_timestep_init
+@@ -450,10 +457,22 @@ end subroutine check_energy_readnl
+     integer   :: ncol      ! number of atmospheric columns
+     character(len=512) :: errmsg
+     integer            :: errflg
++    integer   :: local_vc_dycore ! to treat the special case for SENH
+ 
+     lchnk = state%lchnk
+     ncol  = state%ncol
+ 
++    if(dycore_is('SENH')) then
++      ! for the SENH dycore, use the SE energy formula.
++      ! There are no differences between vc_moist_pressure
++      ! and vc_dry_pressure in check_energy computations
++      ! and cp_or_cv_dycore is still computed consistent
++      ! with the respective thermo approximation for SE and SENH.
++      local_vc_dycore = ENERGY_FORMULA_DYCORE_SE
++    else
++      local_vc_dycore = vc_dycore
++    end if
++
+     ! The code below is split into not-subcolumns and subcolumns code, as there is different handling of the
+     ! cp passed into the hydrostatic energy call. CAM-SIMA does not support subcolumns, so we keep this special
+     ! handling inside this CAM interface. (hplin, 9/9/24)
+@@ -470,10 +489,10 @@ end subroutine check_energy_readnl
+ 
+         local_cp_phys(1:ncol,:) = cpair
+ 
+-        if (vc_dycore == ENERGY_FORMULA_DYCORE_MPAS) then
++        if (local_vc_dycore == ENERGY_FORMULA_DYCORE_MPAS) then
+             ! MPAS specific hydrostatic energy computation (internal energy)
+             local_cp_or_cv_dycore(:ncol,:) = cpair-rair
+-        else if(vc_dycore == ENERGY_FORMULA_DYCORE_SE) then
++        else if(local_vc_dycore == ENERGY_FORMULA_DYCORE_SE) then
+             ! SE specific hydrostatic energy (enthalpy)
+             local_cp_or_cv_dycore(:ncol,:) = cpair
+         else
+@@ -511,7 +530,7 @@ end subroutine check_energy_readnl
+         count           = state%count,                      &
+         teout           = teout(1:ncol),                    & ! dummy argument - actual teout written to pbuf directly below
+         energy_formula_physics = vc_physics,                &
+-        energy_formula_dycore  = vc_dycore,                 &
++        energy_formula_dycore  = local_vc_dycore,           &
+         errmsg          = errmsg, &
+         errflg          = errflg  &
+     )
+@@ -533,6 +552,8 @@ end subroutine check_energy_readnl
+     use physics_types,      only: physics_tend
+     use physconst,          only: cpair, rair, latice, latvap
+     use air_composition,    only: cpairv, cp_or_cv_dycore
++    use dycore,          only: dycore_is
++
+ 
+     ! CCPP-ized subroutine
+     use check_energy_chng,  only: check_energy_chng_run
+@@ -554,16 +575,29 @@ end subroutine check_energy_readnl
+     real(r8)  :: scaling_dycore(state%ncol,pver)
+     character(len=512) :: errmsg
+     integer            :: errflg
++    integer   :: local_vc_dycore ! to treat the special case for SENH
++
+ 
+     lchnk = state%lchnk
+     ncol  = state%ncol
+ 
++    if(dycore_is('SENH')) then
++      ! for the SENH dycore, use the SE energy formula.
++      ! There are no differences between vc_moist_pressure
++      ! and vc_dry_pressure in check_energy computations
++      ! and cp_or_cv_dycore is still computed consistent
++      ! with the respective thermo approximation for SE and SENH.
++      local_vc_dycore = ENERGY_FORMULA_DYCORE_SE
++    else
++      local_vc_dycore = vc_dycore
++    end if
++
+     if(state%psetcols == pcols) then
+         ! No subcolumns
+         local_cp_phys(:ncol,:) = cpairv(:ncol,:,lchnk)
+ 
+         ! Only if using MPAS or SE energy formula cp_or_cv_dycore is nonzero.
+-        if(vc_dycore == ENERGY_FORMULA_DYCORE_MPAS .or. vc_dycore == ENERGY_FORMULA_DYCORE_SE) then
++        if(local_vc_dycore == ENERGY_FORMULA_DYCORE_MPAS .or. local_vc_dycore == ENERGY_FORMULA_DYCORE_SE) then
+             local_cp_or_cv_dycore(:ncol,:) = cp_or_cv_dycore(:ncol,:,lchnk)
+ 
+             scaling_dycore(:ncol,:)  = cpairv(:ncol,:,lchnk)/local_cp_or_cv_dycore(:ncol,:) ! cp/cv scaling
+@@ -577,11 +611,11 @@ end subroutine check_energy_readnl
+         local_cp_phys(:,:) = cpair
+ 
+         ! Note: cp_or_cv set above for pressure coordinate
+-        if (vc_dycore == ENERGY_FORMULA_DYCORE_MPAS) then
++        if (local_vc_dycore == ENERGY_FORMULA_DYCORE_MPAS) then
+             ! compute cv if vertical coordinate is height: cv = cp - R
+             local_cp_or_cv_dycore(:ncol,:) = cpair-rair
+             scaling_dycore(:ncol,:)  = cpairv(:ncol,:,lchnk)/local_cp_or_cv_dycore(:ncol,:) ! cp/cv scaling
+-        else if (vc_dycore == ENERGY_FORMULA_DYCORE_SE) then
++        else if (local_vc_dycore == ENERGY_FORMULA_DYCORE_SE) then
+             ! SE specific hydrostatic energy
+             local_cp_or_cv_dycore(:ncol,:) = cpair
+             scaling_dycore(:ncol,:) = 1.0_r8
+@@ -621,7 +655,7 @@ end subroutine check_energy_readnl
+         latice          = latice,                           &
+         latvap          = latvap,                           &
+         energy_formula_physics = vc_physics,                &
+-        energy_formula_dycore  = vc_dycore,                 &
++        energy_formula_dycore  = local_vc_dycore,           &
+         name            = name,       &
+         flx_vap         = flx_vap,    &
+         flx_cnd         = flx_cnd,    &
+diff --git a/src/physics/cam/physics_types.F90 b/src/physics/cam/physics_types.F90
+index babbc63..7a981ba 100644
+--- a/src/physics/cam/physics_types.F90
++++ b/src/physics/cam/physics_types.F90
+@@ -1213,8 +1213,9 @@ end subroutine physics_ptend_copy
+ 
+     ! SENH (HOMME theta-l/preqx, moist pressure): HOMME's applyCAMforcing_tracers performs
+     ! the moist mass adjustment from FQ relative to the pre-adjustment dp, as in EAM;
+-    ! rescaling q/pdel here as well would double-count it.
+-    if (dycore_is('SENH')) return
++    ! rescaling q/pdel here as well would double-count it. tphysac therefore calls this
++    ! routine for SENH only for thermodynamic-budget diagnostics and restores q, pdel, ps
++    ! and cp_or_cv_dycore afterwards (as for the dry-mass SE and MPAS dycores).
+ 
+     lchnk = state%lchnk
+     ncol  = state%ncol
+@@ -1222,7 +1223,7 @@ end subroutine physics_ptend_copy
+     !
+     ! original code for backwards compatability with FV
+     !
+-    if (.not.(dycore_is('MPAS') .or. dycore_is('SE'))) then
++    if (.not.(dycore_is('MPAS') .or. dycore_is('SE') .or. dycore_is('SENH'))) then
+ 
+       !Initialize the surface pressure
+       state%ps(:ncol) = state%pint(:ncol,1)
+diff --git a/src/physics/cam/physpkg.F90 b/src/physics/cam/physpkg.F90
+index 34b8ab9..7fc3471 100644
+--- a/src/physics/cam/physpkg.F90
++++ b/src/physics/cam/physpkg.F90
+@@ -2002,6 +2002,47 @@ contains
+         state%ps(:ncol)             = tmp_ps(:ncol)
+         cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
+       end if
++    else if (dycore_is('SENH')) then
++      !
++      ! SENH (HOMME theta-l): the moist-mass (dme) adjustment is done by the dynamical
++      ! core in applyCAMforcing_tracers, from the physics-updated q relative to the
++      ! pre-adjustment dp3d. physics_dme_adjust is called here for diagnostics only
++      ! (energy budgets and the physics_dme_adjust snapshots) and the state is restored,
++      ! so the adjustment is not applied twice. Unlike the SE/MPAS branch above, this is
++      ! not gated by thermo_budget_history: the diagnostic call leaves the state unchanged,
++      ! and running it every step lets cam_take_snapshot_before/after='physics_dme_adjust'
++      ! record the physics side of the dme check even when the budgets are off.
++      ! 'dry' constituents still go back to moist mixing ratios, as for other moist dycores.
++      !
++      ! Note: this operation will NOT be reverted with set_wet_to_dry after set_dry_to_wet call
++      !
++      call set_dry_to_wet(state, convert_cnst_type='dry')
++      tmp_trac(:ncol,:pver,:pcnst) = state%q(:ncol,:pver,:pcnst)
++      tmp_pdel(:ncol,:pver)        = state%pdel(:ncol,:pver)
++      tmp_ps(:ncol)                = state%ps(:ncol)
++      tmp_cpcv(:ncol,:pver)        = cp_or_cv_dycore(:ncol,:pver,lchnk)
++      if (trim(cam_take_snapshot_before) == "physics_dme_adjust") then
++        call cam_snapshot_all_outfld_tphysac(cam_snapshot_before_num, state, tend, cam_in, cam_out, pbuf,&
++             fh2o, surfric, obklen, flx_heat)
++      end if
++      !
++      ! update cp/cv for energy computation based in updated water variables
++      !
++      call cam_thermo_water_update(state%q(:ncol,:,:), lchnk, ncol, vc_dycore,&
++           to_dry_factor=state%pdel(:ncol,:)/state%pdeldry(:ncol,:))
++
++      call physics_dme_adjust(state, tend, qini, totliqini, toticeini, ztodt)
++      if (trim(cam_take_snapshot_after) == "physics_dme_adjust") then
++        call cam_snapshot_all_outfld_tphysac(cam_snapshot_after_num, state, tend, cam_in, cam_out, pbuf,&
++             fh2o, surfric, obklen, flx_heat)
++      end if
++      call tot_energy_phys(state, 'phAM')
++      call tot_energy_phys(state, 'dyAM', vc=vc_dycore)
++      ! Restore pre-"physics_dme_adjust" tracers
++      state%q(:ncol,:pver,:pcnst) = tmp_trac(:ncol,:pver,:pcnst)
++      state%pdel(:ncol,:pver)     = tmp_pdel(:ncol,:pver)
++      state%ps(:ncol)             = tmp_ps(:ncol)
++      cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
+     else
+       !
+       ! for moist-mixing ratio based dycores
+@@ -2024,9 +2065,10 @@ contains
+       call tot_energy_phys(state, 'dyAM', vc=vc_dycore)
+     endif
+ 
+-    if (vc_dycore == vc_height.or.vc_dycore == vc_dry_pressure) then
++    if (vc_dycore == vc_height.or.vc_dycore == vc_dry_pressure.or.dycore_is('SENH')) then
+       !
+-      ! MPAS and SE specific scaling of temperature for enforcing energy consistency
++      ! MPAS, SE and SENH specific scaling of temperature for enforcing energy consistency
++      ! (SENH: cp_or_cv_dycore = cpd*R*/Rd, HOMME's constant-kappa enthalpy)
+       ! (and to make sure that temperature dependent diagnostic tendencies
+       !  are computed correctly; e.g. dtcore)
+       !
+diff --git a/src/physics/cam7/physpkg.F90 b/src/physics/cam7/physpkg.F90
+index 1e5335b..0f232eb 100644
+--- a/src/physics/cam7/physpkg.F90
++++ b/src/physics/cam7/physpkg.F90
+@@ -2591,6 +2591,47 @@ contains
+         state%ps(:ncol)             = tmp_ps(:ncol)
+         cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
+       end if
++    else if (dycore_is('SENH')) then
++      !
++      ! SENH (HOMME theta-l): the moist-mass (dme) adjustment is done by the dynamical
++      ! core in applyCAMforcing_tracers, from the physics-updated q relative to the
++      ! pre-adjustment dp3d. physics_dme_adjust is called here for diagnostics only
++      ! (energy budgets and the physics_dme_adjust snapshots) and the state is restored,
++      ! so the adjustment is not applied twice. Unlike the SE/MPAS branch above, this is
++      ! not gated by thermo_budget_history: the diagnostic call leaves the state unchanged,
++      ! and running it every step lets cam_take_snapshot_before/after='physics_dme_adjust'
++      ! record the physics side of the dme check even when the budgets are off.
++      ! 'dry' constituents still go back to moist mixing ratios, as for other moist dycores.
++      !
++      ! Note: this operation will NOT be reverted with set_wet_to_dry after set_dry_to_wet call
++      !
++      call set_dry_to_wet(state, convert_cnst_type='dry')
++      tmp_trac(:ncol,:pver,:pcnst) = state%q(:ncol,:pver,:pcnst)
++      tmp_pdel(:ncol,:pver)        = state%pdel(:ncol,:pver)
++      tmp_ps(:ncol)                = state%ps(:ncol)
++      tmp_cpcv(:ncol,:pver)        = cp_or_cv_dycore(:ncol,:pver,lchnk)
++      if (trim(cam_take_snapshot_before) == "physics_dme_adjust") then
++         call cam_snapshot_all_outfld_tphysac(cam_snapshot_before_num, state, tend, cam_in, cam_out, pbuf,&
++                    fh2o, surfric, obklen, flx_heat, cmfmc, dlf, det_s, det_ice, net_flx)
++      end if
++      !
++      ! update cp/cv for energy computation based in updated water variables
++      !
++      call cam_thermo_water_update(state%q(:ncol,:,:), lchnk, ncol, vc_dycore,&
++           to_dry_factor=state%pdel(:ncol,:)/state%pdeldry(:ncol,:))
++
++      call physics_dme_adjust(state, tend, qini, totliqini, toticeini, ztodt)
++      if (trim(cam_take_snapshot_after) == "physics_dme_adjust") then
++        call cam_snapshot_all_outfld_tphysac(cam_snapshot_after_num, state, tend, cam_in, cam_out, pbuf,&
++             fh2o, surfric, obklen, flx_heat, cmfmc, dlf, det_s, det_ice, net_flx)
++      end if
++      call tot_energy_phys(state, 'phAM')
++      call tot_energy_phys(state, 'dyAM', vc=vc_dycore)
++      ! Restore pre-"physics_dme_adjust" tracers
++      state%q(:ncol,:pver,:pcnst) = tmp_trac(:ncol,:pver,:pcnst)
++      state%pdel(:ncol,:pver)     = tmp_pdel(:ncol,:pver)
++      state%ps(:ncol)             = tmp_ps(:ncol)
++      cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
+     else
+       !
+       ! for moist-mixing ratio based dycores
+@@ -2613,9 +2654,10 @@ contains
+       call tot_energy_phys(state, 'dyAM', vc=vc_dycore)
+     endif
+ 
+-    if (vc_dycore == vc_height.or.vc_dycore == vc_dry_pressure) then
++    if (vc_dycore == vc_height.or.vc_dycore == vc_dry_pressure.or.dycore_is('SENH')) then
+       !
+-      ! MPAS and SE specific scaling of temperature for enforcing energy consistency
++      ! MPAS, SE and SENH specific scaling of temperature for enforcing energy consistency
++      ! (SENH: cp_or_cv_dycore = cpd*R*/Rd, HOMME's constant-kappa enthalpy)
+       ! (and to make sure that temperature dependent diagnostic tendencies
+       !  are computed correctly; e.g. dtcore)
+       !
+diff --git a/src/physics/simple/physpkg.F90 b/src/physics/simple/physpkg.F90
+index 6ae5a9d..8c82e24 100644
+--- a/src/physics/simple/physpkg.F90
++++ b/src/physics/simple/physpkg.F90
+@@ -522,6 +522,7 @@ contains
+     use cam_history,     only: hist_fld_active
+     use cam_thermo,      only: cam_thermo_water_update
+     use cam_budget,      only: thermo_budget_history
++    use cam_snapshot_common,only: cam_snapshot_all_outfld
+     use dyn_tests_utils, only: vc_dycore, vc_height, vc_dry_pressure
+     use air_composition, only: cpairv, cp_or_cv_dycore
+     use time_manager,    only: get_nstep
+@@ -672,6 +673,44 @@ contains
+           state%ps(:ncol)             = tmp_ps(:ncol)
+           cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
+         end if
++      else if (dycore_is('SENH')) then
++        !
++        ! SENH (HOMME theta-l): the moist-mass (dme) adjustment is done by the dynamical
++        ! core in applyCAMforcing_tracers, from the physics-updated q relative to the
++        ! pre-adjustment dp3d. physics_dme_adjust is called here for diagnostics only
++        ! (energy budgets and the physics_dme_adjust snapshots) and the state is restored,
++        ! so the adjustment is not applied twice. It runs every step, not only with
++        ! thermo_budget_history, so cam_take_snapshot_before/after='physics_dme_adjust'
++        ! work with the budgets off. 'dry' constituents still go back to moist mixing
++        ! ratios, as for other moist dycores.
++        !
++        ! Note: this operation will NOT be reverted with set_wet_to_dry after set_dry_to_wet call
++        !
++        call set_dry_to_wet(state, convert_cnst_type='dry')
++        tmp_trac(:ncol,:pver,:pcnst) = state%q(:ncol,:pver,:pcnst)
++        tmp_pdel(:ncol,:pver)        = state%pdel(:ncol,:pver)
++        tmp_ps(:ncol)                = state%ps(:ncol)
++        tmp_cpcv(:ncol,:pver)        = cp_or_cv_dycore(:ncol,:pver,lchnk)
++        if (trim(cam_take_snapshot_before) == "physics_dme_adjust") then
++          call cam_snapshot_all_outfld(cam_snapshot_before_num, state, tend, cam_in, cam_out, pbuf)
++        end if
++        !
++        ! update cp/cv for energy computation based in updated water variables
++        !
++        call cam_thermo_water_update(state%q(:ncol,:,:), lchnk, ncol, vc_dycore,&
++             to_dry_factor=state%pdel(:ncol,:)/state%pdeldry(:ncol,:))
++
++        call physics_dme_adjust(state, tend, qini, totliqini, toticeini, ztodt)
++        if (trim(cam_take_snapshot_after) == "physics_dme_adjust") then
++          call cam_snapshot_all_outfld(cam_snapshot_after_num, state, tend, cam_in, cam_out, pbuf)
++        end if
++        call tot_energy_phys(state, 'phAM')
++        call tot_energy_phys(state, 'dyAM', vc=vc_dycore)
++        ! Restore pre-"physics_dme_adjust" tracers
++        state%q(:ncol,:pver,:pcnst) = tmp_trac(:ncol,:pver,:pcnst)
++        state%pdel(:ncol,:pver)     = tmp_pdel(:ncol,:pver)
++        state%ps(:ncol)             = tmp_ps(:ncol)
++        cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
+       else
+         !
+         ! for moist-mixing ratio based dycores
+@@ -683,9 +722,10 @@ contains
+         call tot_energy_phys(state, 'phAM')
+         call tot_energy_phys(state, 'dyAM', vc=vc_dycore)
+       endif
+-      if (vc_dycore == vc_height.or.vc_dycore == vc_dry_pressure) then
++      if (vc_dycore == vc_height.or.vc_dycore == vc_dry_pressure.or.dycore_is('SENH')) then
+         !
+-        ! MPAS and SE specific scaling of temperature for enforcing energy consistency
++        ! MPAS, SE and SENH specific scaling of temperature for enforcing energy consistency
++        ! (SENH: cp_or_cv_dycore = cpd*R*/Rd, HOMME's constant-kappa enthalpy)
+         ! (and to make sure that temperature dependent diagnostic tendencies
+         !  are computed correctly; e.g. dtcore)
+         !
+-- 
+2.43.0
+
+
+From f4b5da146ef532dfc6101cc6417c76a2362fe705 Mon Sep 17 00:00:00 2001
+From: Nicholas Androski <nandrosk@umich.edu>
+Date: Thu, 3 Dec 2026 22:24:33 +0000
+Subject: [PATCH 4/4] ChangeLog_stormspeed: add the SE-NH condensate loading
+ entry
+
+[Rebased onto cam6_4_219_ss.08 by jtruesdal: entry placed above ss.08 and renamed cam6_4_219_ss.09.]
+---
+ doc/ChangeLog_stormspeed | 78 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/doc/ChangeLog_stormspeed b/doc/ChangeLog_stormspeed
+index fbe1f97..fa719f4 100644
+--- a/doc/ChangeLog_stormspeed
++++ b/doc/ChangeLog_stormspeed
+@@ -12,6 +12,84 @@ Newest entries are at the top.  CAM's own history is in doc/ChangeLog.
+ 
+ ===============================================================
+ 
++Tag name: cam6_4_219_ss.09 (tentative; assigned at merge)
++Originator(s): Nicholas Androski
++Date: Nov 18, 2026
++One-line Summary: SE-NH condensate water loading (HOMME port of mt5555/E3SM PR #10) and energy-consistent physics coupling
++Github PR URL: TBD
++
++Purpose of changes (include the issue number and title text for each relevant GitHub issue):
++- Condensate water loading for SE-NH (HOMME theta-l): dp3d and ps carry the mass of dry air, vapor and the
++  condensates listed in water_species_in_air, and R* = Rd*q_dry + Rv*qv, so theta_v is the density potential
++  temperature. HOMME side is a port of mt5555/E3SM PR #10 (water_loading, condensate_idx, get_q_dry,
++  get_R_star(R,q_dry,qv); Fortran and Kokkos) on stormspeed_homme.01. CAM sets HOMME's condensate list from
++  water_species_in_air, so CAM and HOMME use one list. Off by default (water_species_in_air='Q'), as in HOMME/EAM.
++- Energy consistency of physics forcing for SE-NH: the physics T increment is rescaled by cpairv/cp_or_cv_dycore
++  with cp_or_cv_dycore = cpd*R*/Rd (HOMME applies heating at constant nonhydrostatic pressure, so the dycore gains
++  cp* dT). SENH dycore-energy diagnostics use the SE energy formula with that cp.
++- physics_dme_adjust for SE-NH is diagnostic only (HOMME's applyCAMforcing_tracers does the moist-mass
++  adjustment) and restores the state; it runs every step so the physics_dme_adjust snapshots work without
++  thermo_budget_history.
++- d_p_coupling: pdeldry from all listed water species is kept (it was recomputed from vapor only), so Kessler's
++  dry mixing ratios and dry density and the wet<->dry conversions use HOMME's dry mass.
++- preqx stays vapor-only (water loading is theta-l only); preqx aborts if condensates are listed.
++- Thermodynamic budgets enabled for SE-NH on the GLL grid.
++
++Describe any changes made to build system: N/A
++Describe any changes made to the namelist: water_species_in_air default 'Q' for se_dyn_target theta-l and preqx.
++  HOMME's water_loading and condensate_idx are set from water_species_in_air (not CAM namelist variables).
++List any changes to the defaults for the boundary datasets: N/A
++Describe any substantial timing or memory changes: SE-NH calls physics_dme_adjust (diagnostic, column-local)
++  every step: all of tphysac was ~0.5% of dyn_run in an ne30 FKESSLER theta-l test.
++Code reviewed by: TBD
++List all files eliminated: N/A
++List all files added and what they do: N/A
++
++List all existing files that have been modified, and describe the changes:
++M       src/dynamics/senh/dycore (submodule pointer; .gitmodules fxtag to be updated to the new HOMME tag)
++  - HOMME water_loading port (control_mod, namelist_mod, element_ops, prim_driver_base, theta-l_kokkos C++)
++M       src/dynamics/senh/dyn_comp.F90
++  - set HOMME water_loading/condensate_idx from water_species_in_air; preqx guard; full Q to set_thermostate
++M       src/dynamics/senh/dp_coupling.F90
++  - all-species pdeldry kept; cp_or_cv_dycore updated each physics step
++M       src/dynamics/senh/dycore_budget.F90
++  - budget printing enabled for SENH
++M       src/utils/air_composition.F90
++  - SENH cp_or_cv_dycore = cpd*R*/Rd
++M       src/control/cam_budget.F90
++  - thermo budgets allowed for SENH (GLL grid)
++M       src/physics/cam/check_energy.F90
++  - SE energy formula for SENH dycore-energy diagnostics
++M       src/physics/cam/physics_types.F90
++  - SENH no longer returns early from physics_dme_adjust (diagnostic use)
++M       src/physics/cam/physpkg.F90, src/physics/cam7/physpkg.F90, src/physics/simple/physpkg.F90
++  - SENH diagnostic-only physics_dme_adjust with state restore; T rescaling for SENH
++M       bld/namelist_files/namelist_defaults_senh.xml
++  - water_species_in_air='Q' for theta-l and preqx
++
++If there were any failures reported from running test_driver.sh on any test
++platform, they are listed below with their justification.
++
++aux_cam_e3sm and aux_cam_preqx: not yet run.
++Expected: answer changes in every SE-NH test (theta-l, theta-l_kokkos, preqx) from the T rescaling, including
++  water_species_in_air='Q'. With 'Q', the HOMME port itself is BFB.
++Developer verification (derecho/intel, FKESSLER ne30_ne30 theta-l moist bubble, reduced radius X=120, 150 steps,
++  against the developer's earlier SourceMods on the same base):
++  water_species_in_air='Q': BFB.
++  'Q','CLDLIQ','RAINQM': roundoff-only differences from the HOMME port; the pdeldry fix is the only physics change.
++  Column mass, tracer and energy-budget diagnostics: same pass pattern as the earlier SourceMods.
++Builds: FKESSLER theta-l (ne30_ne30), QPC6 and QPC7 theta-l (ne30pg2). Kokkos not built.
++  preqx does not build on stormspeed before this change (dyn_comp.F90 imports fine_ne, hypervis_power and
++  max_hypervis_courant, absent from HOMME's control_mod at stormspeed_homme.01); the preqx guard is untested.
++
++CAM tag used for the baseline comparison tests if different than previous
++tag: N/A
++
++Summarize any changes to answers: all SE-NH configurations change answers (T rescaling); condensate loading
++is opt-in through water_species_in_air.
++
++===============================================================
++
+ Tag name: cam6_4_219_ss.08
+ Originator(s): jtruesdal
+ Date: Dec 3, 2026
+-- 
+2.43.0
+
