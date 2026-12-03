@@ -1,0 +1,924 @@
+From 371f313e697a01989989d89cf8d4c15ec97376c7 Mon Sep 17 00:00:00 2001
+From: Nicholas Androski <nandrosk@umich.edu>
+Date: Wed, 18 Nov 2026 21:08:03 -0700
+Subject: [PATCH] HOMME: condensate water loading (port of mt5555/E3SM PR #10)
+
+Port the HOMME source changes from mt5555/E3SM PR #10 onto
+stormspeed_homme.01. This replaces the earlier CL commit (e0dc45e2), which
+read the species list from CAM's air_composition module.
+
+- control_mod/namelist_mod: water_loading flag, num_condensates and
+  condensate_idx (tracer indices of the condensates; vapor is tracer 1).
+- element_ops: new get_q_dry; get_R_star(R, q_dry, qv) with
+  R* = Rd*q_dry + Rv*qv when water_loading, legacy vapor-only form otherwise.
+- prim_driver_base (applyCAMforcing_tracers): the ps/dp3d mass adjustment
+  sums vapor plus the listed condensates.
+- theta-l_kokkos C++ (ForcingFunctor, ElementOps, GllFvRemap): same changes.
+- No dependence on CAM modules, so standalone HOMME builds again.
+
+Answer impact: bit-for-bit with water_loading=.false.; roundoff-level
+differences with water_loading=.true. relative to e0dc45e2 (summation order).
+Verified in CAM (FKESSLER moist bubble, theta-l Fortran target): bit-for-bit
+with water_species_in_air='Q'; roundoff-only with 'Q','CLDLIQ','RAINQM'.
+The Kokkos target was not compiled or tested.
+
+AI disclosure: changes ported and verified with Claude Code (Anthropic).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ components/homme/src/share/control_mod.F90    |  7 ++
+ .../homme/src/share/cxx/GllFvRemapImpl.cpp    |  8 +-
+ .../homme/src/share/cxx/SimulationParams.hpp  | 23 +++++
+ components/homme/src/share/namelist_mod.F90   | 25 ++++-
+ .../homme/src/share/prim_driver_base.F90      | 72 +++++++++++----
+ .../homme/src/theta-l/share/element_ops.F90   | 91 +++++++++++++++----
+ .../src/theta-l_kokkos/cxx/ElementOps.hpp     | 80 ++++++++++++++--
+ .../src/theta-l_kokkos/cxx/ForcingFunctor.hpp | 75 ++++++++++-----
+ .../cxx/cxx_f90_interface_theta.cpp           | 14 +++
+ .../src/theta-l_kokkos/prim_driver_mod.F90    | 11 ++-
+ .../src/theta-l_kokkos/theta_f2c_mod.F90      | 10 ++
+ 11 files changed, 343 insertions(+), 73 deletions(-)
+
+diff --git a/components/homme/src/share/control_mod.F90 b/components/homme/src/share/control_mod.F90
+index 73606ad..b5ee1ef 100644
+--- a/components/homme/src/share/control_mod.F90
++++ b/components/homme/src/share/control_mod.F90
+@@ -151,6 +151,13 @@ module control_mod
+   integer, public  :: use_cpstar=0          ! use cp or cp* in thermodynamics
+   logical, public  :: use_moisture=.false.  ! use Q(:,:,:,1) to compute T_v
+ 
++  ! condensate water loading: dp3d is total mass (dry air + vapor + condensates),
++  ! so dry mass removes the condensate tracers listed in condensate_idx as well as vapor
++  integer, public, parameter :: max_condensates=10
++  logical, public  :: water_loading=.false.
++  integer, public  :: num_condensates=0                 ! number of entries in condensate_idx
++  integer, public  :: condensate_idx(max_condensates)=0 ! tracer indices of the condensates (1-based)
++
+   
+   integer              , public :: maxits         ! max iterations of solver
+   real (kind=real_kind), public :: tol            ! solver tolerance (convergence criteria)
+diff --git a/components/homme/src/share/cxx/GllFvRemapImpl.cpp b/components/homme/src/share/cxx/GllFvRemapImpl.cpp
+index 21bbc14..7816bab 100644
+--- a/components/homme/src/share/cxx/GllFvRemapImpl.cpp
++++ b/components/homme/src/share/cxx/GllFvRemapImpl.cpp
+@@ -420,6 +420,7 @@ void GllFvRemapImpl
+   
+   const bool use_moisture = m_data.use_moisture;
+   const bool theta_hydrostatic_mode = m_data.theta_hydrostatic_mode;
++  const auto water_loading = Context::singleton().get<SimulationParams>().water_loading;
+ 
+   const bool want_dp_fv_out = dp_fv_out_ptr != nullptr;
+   VPhys2T dp_fv_out;
+@@ -509,9 +510,10 @@ void GllFvRemapImpl
+         else
+           eos.compute_pnh_and_exner(kv, vthdp_ij, Homme::subview(phi_i,ie,timeidx,i,j),
+                                     wrk_ij, exner_ij);
+-        // theta_g
+-        ops.get_temperature(kv, eos, use_moisture, dp3d_ij, exner_ij, vthdp_ij,
+-                            Homme::subview(q_g,ie,0,i,j), wrk_ij, th_g_ij);
++        // theta_g. If not moist, qsize might be 0, so q_g is not accessed.
++        const auto q_ij = [&] (const int iq, const int k) -> Scalar { return q_g(ie,iq,i,j,k); };
++        ops.get_temperature(kv, eos, use_moisture, water_loading, dp3d_ij, exner_ij, vthdp_ij,
++                            q_ij, wrk_ij, th_g_ij);
+         const auto& rexner_ij = exner_ij;
+         parallel_for(tvr, [&] (int k) { // could avoid this in H case but then would lose BFB
+           rexner_ij(k) = p_g_ij(k);
+diff --git a/components/homme/src/share/cxx/SimulationParams.hpp b/components/homme/src/share/cxx/SimulationParams.hpp
+index b5a819e..e41c5b0 100644
+--- a/components/homme/src/share/cxx/SimulationParams.hpp
++++ b/components/homme/src/share/cxx/SimulationParams.hpp
+@@ -14,6 +14,20 @@
+ namespace Homme
+ {
+ 
++/*
++ * Condensate water loading. When enabled, dp3d is total mass (dry air + vapor
++ * + condensates), and dry mass removes the listed condensate tracers as well as
++ * vapor (tracer 0). Small and trivially copyable, so kernels capture it by value.
++ */
++struct WaterLoading
++{
++  static constexpr int max_condensates = 10; // matches control_mod::max_condensates
++
++  bool enabled = false;
++  int  num_condensates = 0;
++  int  condensate_idx[max_condensates] = {}; // 0-based tracer indices
++};
++
+ /*
+  * A struct to hold simulation parameters.
+  *
+@@ -24,6 +38,7 @@ struct SimulationParams
+ 
+   TimeStepType  time_step_type;
+   bool          use_moisture;
++  WaterLoading  water_loading;
+   RemapAlg      remap_alg;
+   TestCase      test_case;
+   ForcingAlg    ftype = ForcingAlg::FORCING_OFF;
+@@ -86,6 +101,14 @@ inline void SimulationParams::print (std::ostream& out) {
+   out << "\n************** CXX SimulationParams **********************\n\n";
+   out << "   time_step_type: " << etoi(time_step_type) << "\n";
+   out << "   use_moisture: " << (use_moisture ? "moist" : "dry") << "\n";
++  out << "   water_loading: " << (water_loading.enabled ? "yes" : "no") << "\n";
++  if (water_loading.enabled) {
++    out << "   condensate_idx:";
++    for (int i=0; i<water_loading.num_condensates; ++i) {
++      out << " " << water_loading.condensate_idx[i];
++    }
++    out << "\n";
++  }
+   out << "   remap_alg: " << etoi(remap_alg) << "\n";
+   out << "   test case: " << etoi(test_case) << "\n";
+   out << "   ftype: " << etoi(ftype) << "\n";
+diff --git a/components/homme/src/share/namelist_mod.F90 b/components/homme/src/share/namelist_mod.F90
+index a26592b..b0d5e7b 100644
+--- a/components/homme/src/share/namelist_mod.F90
++++ b/components/homme/src/share/namelist_mod.F90
+@@ -91,6 +91,10 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
+     u_perturb,     &        ! J&W baroclinic test perturbation size
+     moisture,      &
+     use_moisture,      &
++    water_loading,     &
++    num_condensates,   &
++    condensate_idx,    &
++    max_condensates,   &
+     vfile_mid,     &
+     vfile_int,     &
+     vanalytic,     &
+@@ -356,7 +360,9 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
+       restartdir,      &             ! name of the restart directory for OUTPUT
+       runtype,         &
+       tstep,           &             ! dynamics time step
+-      moisture
++      moisture,        &
++      water_loading,   &             ! dp3d includes condensates (requires moisture)
++      condensate_idx                 ! tracer indices (1-based) of the condensates
+     ! control parameters for dcmip stand-alone tests
+     namelist /ctl_nl/     &
+       dcmip2_0_h0,        & !dcmip2-0 mountain height           (meters)
+@@ -884,6 +890,8 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
+     call MPI_bcast(LFTfreq,1,MPIinteger_t ,par%root,par%comm,ierr)
+     call MPI_bcast(prescribed_wind,1,MPIinteger_t ,par%root,par%comm,ierr)
+     call MPI_bcast(moisture,MAX_STRING_LEN,MPIChar_t ,par%root,par%comm,ierr)
++    call MPI_bcast(water_loading,1,MPIlogical_t ,par%root,par%comm,ierr)
++    call MPI_bcast(condensate_idx,max_condensates,MPIinteger_t ,par%root,par%comm,ierr)
+     call MPI_bcast(se_fv_phys_remap_alg,1,MPIinteger_t ,par%root,par%comm,ierr)
+     call MPI_bcast(internal_diagnostics_level,1,MPIinteger_t ,par%root,par%comm,ierr)
+ 
+@@ -935,6 +943,21 @@ use physical_constants, only : Sx, Sy, Lx, Ly, dx, dy, dx_ref, dy_ref
+ 
+     if(par%masterproc) print *, "use moisture:", use_moisture
+ 
++    ! condensate water loading: the condensates are the nonzero entries of condensate_idx
++    num_condensates = count(condensate_idx > 0)
++    if (water_loading) then
++       if (.not. use_moisture) call abortmp('water_loading requires moisture')
++       if (any(condensate_idx(num_condensates+1:) /= 0)) &
++            call abortmp('water_loading: condensate_idx entries must be listed first, with no gaps')
++       if (any(condensate_idx(1:num_condensates) < 2) .or. any(condensate_idx(1:num_condensates) > qsize)) &
++            call abortmp('water_loading: condensate_idx entries must be in [2,qsize]')
++       do i=2,num_condensates
++          if (any(condensate_idx(1:i-1) == condensate_idx(i))) &
++               call abortmp('water_loading: condensate_idx entries must not repeat')
++       enddo
++       if(par%masterproc) print *, "water loading condensates:", condensate_idx(1:num_condensates)
++    endif
++
+ 
+     ! use maximum available:
+     if (NThreads == -1) then
+diff --git a/components/homme/src/share/prim_driver_base.F90 b/components/homme/src/share/prim_driver_base.F90
+index 505d892..cd81102 100644
+--- a/components/homme/src/share/prim_driver_base.F90
++++ b/components/homme/src/share/prim_driver_base.F90
+@@ -1508,11 +1508,12 @@ contains
+   !    remap                    remap back to ref levels.  ps_v now valid
+   !    write restart files      ps_v ok for restart
+   !
+-  use control_mod,        only : use_moisture, dt_remap_factor
++  use control_mod,        only : use_moisture, dt_remap_factor, water_loading, &
++                                 num_condensates, condensate_idx, max_condensates
+   use hybvcoord_mod,      only : hvcoord_t
+ #ifdef MODEL_THETA_L
+   use physical_constants, only : cp, g, kappa, Rgas, p0
+-  use element_ops,        only : get_temperature, get_r_star, get_hydro_pressure
++  use element_ops,        only : get_temperature, get_q_dry, get_R_star, get_hydro_pressure
+   use eos,                only : pnh_and_exner_from_eos
+ #ifdef HOMMEXX_BFB_TESTING
+   use bfb_mod,            only : bfb_pow
+@@ -1526,8 +1527,12 @@ contains
+   logical,                intent(in)    :: adjustment
+ 
+   ! local
+-  integer :: i,j,k,q
+-  real (kind=real_kind)  :: fq
++  integer :: i,j,k,q,ic,ncond,iw
++  real (kind=real_kind)  :: fq, dq
++  ! applied Qdp increments of the water species (no adjustment): vapor in slot 0,
++  ! condensate ic in slot ic
++  real (kind=real_kind)  :: dqdp(np,np,nlev,0:max_condensates)
++  real (kind=real_kind)  :: fq_water(np,np,nlev)   ! sum of dqdp over the water species
+   real (kind=real_kind)  :: dp(np,np,nlev), ps(np,np), dp_adj(np,np,nlev)
+   real (kind=real_kind)  :: phydro(np,np,nlev)  ! hydrostatic pressure
+   logical :: adjust_ps   ! adjust PS or DP3D to conserve dry mass
+@@ -1538,6 +1543,7 @@ contains
+   real (kind=real_kind)  :: pnh(np,np,nlev)
+   real (kind=real_kind)  :: phi_n1(np,np,nlevp)
+   real (kind=real_kind)  :: rstarn1(np,np,nlev)
++  real (kind=real_kind)  :: q_dry(np,np,nlev)
+   real (kind=real_kind)  :: exner(np,np,nlev)
+   real (kind=real_kind)  :: dpnh_dp_i(np,np,nlevp)
+ #endif
+@@ -1587,10 +1593,17 @@ contains
+    do k=1,nlev
+       pprime(:,:,k) = pnh(:,:,k)-phydro(:,:,k)
+    enddo
+-   call get_R_star(rstarn1,elem%state%Q(:,:,:,1))
++   call get_q_dry(q_dry,elem%state%Q)
++   call get_R_star(rstarn1,q_dry,elem%state%Q(:,:,:,1))
+    tn1=exner* elem%state%vtheta_dp(:,:,:,np1)*(Rgas/rstarn1) / dp
+ #endif
+ 
++   ! the water species change the mass of dp: vapor (Q1) and, with water_loading,
++   ! the condensates. This keeps the dry mass fixed. Each sum starts
++   ! from the vapor term, so without condensates it is unchanged.
++   ncond = 0
++   if (water_loading) ncond = num_condensates
++
+    if (adjustment) then 
+ 
+       ! hard adjust Q from physics.  negativity check done in physics
+@@ -1603,19 +1616,23 @@ contains
+                   !        dyn_in%elem(ie)%state%Qdp(i,j,k,q,tl_fQdp) + fq 
+                   elem%state%Qdp(i,j,k,q,np1_qdp) = &
+                        dp(i,j,k)*elem%derived%FQ(i,j,k,q)
+-                  
+-                  if (q==1) then
+-                     fq = dp(i,j,k)*( elem%derived%FQ(i,j,k,q) -&
+-                          elem%state%Q(i,j,k,q))
+-                     ! force ps to conserve mass:  
++               enddo
++
++               if (qsize>0) then
++                  dq = elem%derived%FQ(i,j,k,1) - elem%state%Q(i,j,k,1)
++                  do ic=1,ncond
++                     q = condensate_idx(ic)
++                     dq = dq + (elem%derived%FQ(i,j,k,q) - elem%state%Q(i,j,k,q))
++                  enddo
++                  fq = dp(i,j,k)*dq
++                  ! force ps to conserve mass:  
+ #ifdef HOMMEXX_BFB_TESTING
+-                     sum_fq(i,j) = sum_fq(i,j) + fq
++                  sum_fq(i,j) = sum_fq(i,j) + fq
+ #else
+-                     ps(i,j)=ps(i,j) + fq
++                  ps(i,j)=ps(i,j) + fq
+ #endif
+-                     dp_adj(i,j,k)=dp_adj(i,j,k) + fq   !  ps =  ps0+sum(dp(k))
+-                  endif
+-               enddo
++                  dp_adj(i,j,k)=dp_adj(i,j,k) + fq   !  ps =  ps0+sum(dp(k))
++               endif
+             end do
+          end do
+       end do
+@@ -1630,6 +1647,12 @@ contains
+       ! apply forcing to Qdp
+       elem%derived%FQps(:,:)=0
+       do q=1,qsize
++         ! slot of tracer q in dqdp, or -1 if it is not a water species
++         iw = -1
++         if (q==1) iw = 0
++         do ic=1,ncond
++            if (condensate_idx(ic)==q) iw = ic
++         enddo
+          do k=1,nlev
+             do j=1,np
+                do i=1,np
+@@ -1642,15 +1665,23 @@ contains
+                      endif
+                   endif
+                   elem%state%Qdp(i,j,k,q,np1_qdp) = elem%state%Qdp(i,j,k,q,np1_qdp)+fq
+-                  if (q==1) then
+-                     elem%derived%FQps(i,j)=elem%derived%FQps(i,j)+fq/dt
+-                     dp_adj(i,j,k)=dp_adj(i,j,k) + fq
+-                  endif
++                  if (iw>=0) dqdp(i,j,k,iw) = fq
+                enddo
+             enddo
+          enddo
+       enddo
+ 
++      if (qsize>0) then
++         fq_water(:,:,:) = dqdp(:,:,:,0)
++         do ic=1,ncond
++            fq_water(:,:,:) = fq_water(:,:,:) + dqdp(:,:,:,ic)
++         enddo
++         do k=1,nlev
++            elem%derived%FQps(:,:)=elem%derived%FQps(:,:)+fq_water(:,:,k)/dt
++            dp_adj(:,:,k)=dp_adj(:,:,k) + fq_water(:,:,k)
++         enddo
++      endif
++
+       ! to conserve dry mass in the precese of Q1 forcing:
+       ps(:,:) = ps(:,:) + dt*elem%derived%FQps(:,:)
+    endif ! if adjustment
+@@ -1697,7 +1728,8 @@ contains
+    endif
+    
+    !update temperature
+-   call get_R_star(rstarn1,elem%state%Q(:,:,:,1))
++   call get_q_dry(q_dry,elem%state%Q)
++   call get_R_star(rstarn1,q_dry,elem%state%Q(:,:,:,1))
+    tn1(:,:,:) = tn1(:,:,:) + dt*elem%derived%FT(:,:,:)
+    
+    
+diff --git a/components/homme/src/theta-l/share/element_ops.F90 b/components/homme/src/theta-l/share/element_ops.F90
+index 033c956..eb6bc55 100644
+--- a/components/homme/src/theta-l/share/element_ops.F90
++++ b/components/homme/src/theta-l/share/element_ops.F90
+@@ -48,6 +48,7 @@
+ !  get_phi()
+ !  get_cp_star()
+ !  get_R_star()
++!  get_q_dry()
+ !  set_theta_ref()
+ !
+ !
+@@ -61,7 +62,8 @@ module element_ops
+   use perf_mod,       only: t_startf, t_stopf, t_barrierf, t_adj_detailf ! _EXTERNAL
+   use parallel_mod,   only: abortmp
+   use physical_constants, only : p0, Cp, Rgas, Rwater_vapor, Cpwater_vapor, kappa, g, dd_pi, TREF
+-  use control_mod,    only: use_moisture, theta_hydrostatic_mode, hv_ref_profiles
++  use control_mod,    only: use_moisture, theta_hydrostatic_mode, hv_ref_profiles, &
++                            water_loading, num_condensates, condensate_idx
+   use eos,            only: pnh_and_exner_from_eos, phi_from_eos
+   implicit none
+   private
+@@ -70,6 +72,7 @@ module element_ops
+ 
+   public get_field, get_field_i, get_state, get_pottemp
+   public get_temperature, get_phi, get_R_star, get_hydro_pressure, get_hydro_pressure_i
++  public get_q_dry
+   public set_thermostate, set_state, set_state_i, set_elem_state
+   public set_forcing_rayleigh_friction
+   public initialize_reference_states, set_theta_ref
+@@ -92,6 +95,7 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+ 
+   integer :: k
+   real(kind=real_kind), dimension(np,np,nlev) :: tmp, p, pnh, dp, omega, rho, T, cp_star, Rstar
++  real(kind=real_kind), dimension(np,np,nlev) :: q_dry
+   real(kind=real_kind), dimension(np,np,nlevp) :: phi_i,pi_i
+ 
+ 
+@@ -116,7 +120,8 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+     case('rho')
+ 
+       call get_nonhydro_pressure(elem,pnh,tmp,hvcoord,nt)
+-      call get_R_star(Rstar,elem%state%Q(:,:,:,1))
++      call get_q_dry(q_dry,elem%state%Q)
++      call get_R_star(Rstar,q_dry,elem%state%Q(:,:,:,1))
+       call get_temperature(elem,T,hvcoord,nt)
+       field = pnh/(Rstar*T)
+ 
+@@ -187,9 +192,11 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+   !   local
+   real (kind=real_kind) :: dp(np,np,nlev)
+   real (kind=real_kind) :: Rstar(np,np,nlev)
++  real (kind=real_kind) :: q_dry(np,np,nlev)
+   integer :: k
+ 
+-  call get_R_star(Rstar,elem%state%Q(:,:,:,1))
++  call get_q_dry(q_dry,elem%state%Q)
++  call get_R_star(Rstar,q_dry,elem%state%Q(:,:,:,1))
+ 
+   pottemp(:,:,:) = Rgas*elem%state%vtheta_dp(:,:,:,nt)/(Rstar(:,:,:)*elem%state%dp3d(:,:,:,nt))
+ 
+@@ -210,6 +217,7 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+ 
+   !   local
+   real (kind=real_kind) :: dp(np,np,nlev)
++  real (kind=real_kind) :: q_dry(np,np,nlev)
+   real (kind=real_kind) :: Rstar(np,np,nlev)
+   real (kind=real_kind) :: exner(np,np,nlev)
+   real (kind=real_kind) :: pnh(np,np,nlev)
+@@ -218,7 +226,8 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+ 
+ 
+   dp=elem%state%dp3d(:,:,:,nt)
+-  call get_R_star(Rstar,elem%state%Q(:,:,:,1))
++  call get_q_dry(q_dry,elem%state%Q)
++  call get_R_star(Rstar,q_dry,elem%state%Q(:,:,:,1))
+ 
+   call pnh_and_exner_from_eos(hvcoord,elem%state%vtheta_dp(:,:,:,nt),&
+           dp,elem%state%phinh_i(:,:,:,nt),pnh,exner,dpnh_dp_i)
+@@ -415,19 +424,58 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+ 
+ 
+   !_____________________________________________________________________
+-  subroutine get_R_star(R_star,Q)
++  subroutine get_q_dry(q_dry,Q)
++  !
++  ! dry-air mass fraction of each level, q_dry = dp_dry/dp, where dp is total
++  ! mass (dry air + vapor + condensates). Q(:,:,:,1) is vapor, and with
++  ! water_loading the condensates are the tracers listed in condensate_idx,
++  ! all per unit total mass dp. Without moisture, the air is all dry.
++  !
++  implicit none
++  real (kind=real_kind), intent(out):: q_dry(np,np,nlev)
++  real (kind=real_kind), intent(in) :: Q(:,:,:,:)
++
++  real (kind=real_kind) :: qcond(np,np,nlev)
++  integer :: ic
++
++  if (.not. use_moisture) then
++     ! all dry air (Q is not used, since qsize might be 0)
++     q_dry(:,:,:) = 1
++     return
++  endif
++
++  qcond(:,:,:) = 0
++  if (water_loading) then
++     do ic=1,num_condensates
++        qcond(:,:,:) = qcond(:,:,:) + Q(:,:,:,condensate_idx(ic))
++     enddo
++  endif
++  q_dry(:,:,:) = 1 - Q(:,:,:,1) - qcond(:,:,:)
++  end subroutine
++
++
++  !_____________________________________________________________________
++  subroutine get_R_star(R_star,q_dry,qv)
++  !
++  ! R* involves only dry air and vapor: R* = Rd·q_dry + Rv·qv, with q_dry from
++  ! get_q_dry and qv both per unit total mass. With water_loading, q_dry also
++  ! excludes the condensates. Without moisture, the air is all dry and R* = Rd.
+   !
+   implicit none
+   real (kind=real_kind), intent(out):: R_star(np,np,nlev)
+-  real (kind=real_kind), intent(in) :: Q(np,np,nlev)
++  real (kind=real_kind), intent(in) :: q_dry(np,np,nlev)
++  real (kind=real_kind), intent(in) :: qv(np,np,nlev)
+ 
+   integer :: k
+-  if (use_moisture) then
++  if (.not. use_moisture) then
++     R_star(:,:,:)=Rgas
++  else if (water_loading) then
++     R_star(:,:,:) = Rgas*q_dry(:,:,:) + Rwater_vapor*qv(:,:,:)
++  else
++     ! BFB-only: legacy qv-only form, kept so water_loading=false matches baselines; remove in follow-up PR
+      do k=1,nlev
+-        R_star(:,:,k) =(Rgas + (Rwater_vapor - Rgas)*Q(:,:,k))
++        R_star(:,:,k) =(Rgas + (Rwater_vapor - Rgas)*qv(:,:,k))
+      enddo
+-  else
+-     R_star(:,:,:)=Rgas
+   endif
+   end subroutine
+ 
+@@ -449,10 +497,11 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+ 
+ 
+   !_____________________________________________________________________
+-  subroutine set_thermostate(elem,ps,temperature,hvcoord,qv)
++  subroutine set_thermostate(elem,ps,temperature,hvcoord,Q)
+   !
+   ! Assuming a hydrostatic intital state and given surface pressure,
+-  ! and no moisture, compute theta and phi
++  ! compute theta and phi. Without Q, the state is dry. With Q, R* is
++  ! computed from the dry-air mass fraction (get_q_dry, then get_R_star).
+   !
+   ! input:  ps_v, temperature
+   ! ouput:  state variables:   vtheta_dp, phi
+@@ -463,13 +512,14 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+   real (kind=real_kind), intent(in) :: temperature(np,np,nlev)
+   type (hvcoord_t),     intent(in)  :: hvcoord                      ! hybrid vertical coordinate struct
+   real (kind=real_kind), intent(in) :: ps(np,np)
+-  real (kind=real_kind), intent(in), optional :: qv(np,np,nlev)  ! water vapor mixing ratio
++  real (kind=real_kind), intent(in), optional :: Q(:,:,:,:)  ! tracer mixing ratios, vapor in Q(:,:,:,1)
+ 
+   !   local
+   real (kind=real_kind) :: p(np,np,nlev)
+   real (kind=real_kind) :: pi_i(np,np,nlevp)
+   real (kind=real_kind) :: dp(np,np,nlev)
+   real (kind=real_kind) :: Rstar(np,np,nlev)
++  real (kind=real_kind) :: q_dry(np,np,nlev)
+   integer :: k, nt
+ 
+   nt = 1
+@@ -498,8 +548,9 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+   enddo
+   elem%state%ps_v(:,:,nt)=ps
+ 
+-  if (present(qv)) then
+-     call get_R_star(Rstar,qv)
++  if (present(Q)) then
++     call get_q_dry(q_dry,Q)
++     call get_R_star(Rstar,q_dry,Q(:,:,:,1))
+      elem%state%vtheta_dp(:,:,:,nt)=elem%state%vtheta_dp(:,:,:,nt)*Rstar(:,:,:)/Rgas
+   endif
+ 
+@@ -575,10 +626,11 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+   integer,          intent(in)    :: n0,n1,ntQ
+   type(element_t),  intent(inout) :: elem
+   integer :: n
+-  real(real_kind), dimension(np,np,nlev) :: Rstar
++  real(real_kind), dimension(np,np,nlev) :: Rstar, q_dry
+ 
+   ! get cp and kappa for dry or moist cases
+-  call get_R_star(Rstar,elem%state%Q(:,:,:,1))
++  call get_q_dry(q_dry,elem%state%Q)
++  call get_R_star(Rstar,q_dry,elem%state%Q(:,:,:,1))
+ 
+   do n=n0,n1
+     ! set prognostic state variables at level midpoints
+@@ -611,7 +663,7 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+     type(element_t), intent(inout) :: elem
+     type (hvcoord_t),intent(in)    :: hvcoord                      ! hybrid vertical coordinate struct
+ 
+-    real(real_kind) , dimension(np,np,nlev) :: Rstar,exner,temp
++    real(real_kind) , dimension(np,np,nlev) :: Rstar,exner,temp,q_dry
+     real(real_kind) , dimension(np,np,nlevp):: dpnh_dp_i,phi_i
+ 
+     integer :: k
+@@ -626,7 +678,8 @@ recursive subroutine get_field(elem,name,field,hvcoord,nt,ntQ)
+        w(:,:,k) = (elem%state%w_i(:,:,k,nt) + elem%state%w_i(:,:,k+1,nt))/2
+     end do
+ 
+-    call get_R_star(Rstar,elem%state%Q(:,:,:,1))
++    call get_q_dry(q_dry,elem%state%Q)
++    call get_R_star(Rstar,q_dry,elem%state%Q(:,:,:,1))
+     call pnh_and_exner_from_eos(hvcoord,elem%state%vtheta_dp(:,:,:,nt),dp,phi_i,&
+          pnh,exner,dpnh_dp_i)
+ 
+diff --git a/components/homme/src/theta-l_kokkos/cxx/ElementOps.hpp b/components/homme/src/theta-l_kokkos/cxx/ElementOps.hpp
+index 935c985..7095573 100644
+--- a/components/homme/src/theta-l_kokkos/cxx/ElementOps.hpp
++++ b/components/homme/src/theta-l_kokkos/cxx/ElementOps.hpp
+@@ -7,6 +7,7 @@
+ #include "ColumnOps.hpp"
+ #include "EquationOfState.hpp"
+ #include "PhysicalConstants.hpp"
++#include "SimulationParams.hpp"
+ 
+ #include "utilities/BfbUtils.hpp"
+ 
+@@ -22,22 +23,80 @@ public:
+     m_hvcoord = hvcoord;
+   }
+ 
++  // Dry mass of a layer: the total mass dp minus vapor and condensates.
++  // With qcond=0 this is bitwise identical to dp*(1-qv).
++  template<typename ScalarT>
++  KOKKOS_INLINE_FUNCTION static
++  ScalarT compute_dp_dry (const ScalarT& dp, const ScalarT& qv, const ScalarT& qcond) {
++    return dp*(1.0 - qv - qcond);
++  }
++
++  // Dry-air mass fraction of a layer, q_dry = dp_dry/dp. Like qv and qcond, it is
++  // per unit total mass dp (dry air + vapor + condensates).
++  template<typename ScalarT>
++  KOKKOS_INLINE_FUNCTION static
++  ScalarT compute_q_dry (const ScalarT& qv, const ScalarT& qcond) {
++    return 1.0 - qv - qcond;
++  }
++
++  // Dry-air mass fraction q_dry of each level. q(iq,ilev) returns the mixing ratio
++  // (per unit total mass dp) of tracer iq, with vapor in tracer 0. The condensates
++  // are the tracers listed in wl (none if disabled). If use_moisture is false, the
++  // air is all dry (q is not called, since qsize might be 0).
++  template<typename QProvider>
++  KOKKOS_INLINE_FUNCTION
++  void get_q_dry (const KernelVariables& kv,
++                  const bool use_moisture,
++                  const WaterLoading& wl,
++                  const QProvider& q,
++                  const ExecViewUnmanaged<Scalar[NUM_LEV]>& q_dry) const {
++    if (not use_moisture) {
++      Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
++                           [&](const int ilev) {
++        q_dry(ilev) = 1.0;
++      });
++      return;
++    }
++    Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
++                         [&](const int ilev) {
++      Scalar qcond(0.0);
++      if (wl.enabled) {
++        for (int ic=0; ic<wl.num_condensates; ++ic) {
++          qcond += q(wl.condensate_idx[ic],ilev);
++        }
++      }
++      q_dry(ilev) = compute_q_dry(q(0,ilev),qcond);
++    });
++  }
++
++  // R* involves only dry air and vapor: R* = Rd*q_dry + Rv*qv, with q_dry from
++  // get_q_dry and qv both per unit total mass. With water loading, q_dry also
++  // excludes the condensates. R may alias q_dry. If use_moisture is false, the
++  // air is all dry, R* = Rd, and qv is not called (qsize might be 0).
+   template<typename InputProvider>
+   KOKKOS_INLINE_FUNCTION
+   void get_R_star (const KernelVariables& kv,
+                    const bool use_moisture,
+-                   const InputProvider& Q,
++                   const WaterLoading& wl,
++                   const ExecViewUnmanaged<const Scalar[NUM_LEV]>& q_dry,
++                   const InputProvider& qv,
+                    const ExecViewUnmanaged<Scalar[NUM_LEV]>& R) const {
+     using namespace PhysicalConstants;
+-    if (use_moisture) {
++    if (not use_moisture) {
++      Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
++                           [&](const int ilev) {
++        R(ilev) = Rgas;
++      });
++    } else if (wl.enabled) {
+       Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
+                            [&](const int ilev) {
+-        R(ilev) = (Rgas + (Rwater_vapor-Rgas)*Q(ilev));
++        R(ilev) = Rgas*q_dry(ilev) + Rwater_vapor*qv(ilev);
+       });
+     } else {
++      // BFB-only: legacy qv-only form, kept so water_loading=false matches baselines; remove in follow-up PR
+       Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
+                            [&](const int ilev) {
+-        R(ilev) = Rgas;
++        R(ilev) = (Rgas + (Rwater_vapor-Rgas)*qv(ilev));
+       });
+     }
+   }
+@@ -53,18 +112,25 @@ public:
+     ColumnOps::compute_midpoint_values(kv,p_i,pi);
+   }
+ 
+-  KOKKOS_FUNCTION
++  // Temperature from vtheta_dp, with R* from the dry-air mass fraction (get_q_dry,
++  // then get_R_star). q(iq,ilev) is as in get_q_dry. Rstar is scratch.
++  template<typename QProvider>
++  KOKKOS_INLINE_FUNCTION
+   void get_temperature (const KernelVariables& kv,
+                         const EquationOfState& eos,
+                         const bool use_moisture,
++                        const WaterLoading& wl,
+                         const ExecViewUnmanaged<const Scalar[NUM_LEV]>& dp,
+                         const ExecViewUnmanaged<const Scalar[NUM_LEV]>& exner,
+                         const ExecViewUnmanaged<const Scalar[NUM_LEV]>& vtheta_dp,
+-                        const ExecViewUnmanaged<const Scalar[NUM_LEV]>& qv,
++                        const QProvider& q,
+                         const ExecViewUnmanaged<Scalar[NUM_LEV]>& Rstar,
+                         const ExecViewUnmanaged<Scalar[NUM_LEV]>& T) const {
+     using namespace PhysicalConstants;
+-    get_R_star(kv, use_moisture, qv, Rstar);
++    // Rstar holds q_dry, then R* (computed in place)
++    get_q_dry(kv, use_moisture, wl, q, Rstar);
++    const auto qv = [&](const int ilev)->Scalar { return q(0,ilev); };
++    get_R_star(kv, use_moisture, wl, Rstar, qv, Rstar);
+     Kokkos::parallel_for(
+       Kokkos::ThreadVectorRange(kv.team, NUM_LEV),
+       [&] (const int k) { T(k) = Rgas * vtheta_dp(k) * exner(k) / (Rstar(k) * dp(k)); });
+diff --git a/components/homme/src/theta-l_kokkos/cxx/ForcingFunctor.hpp b/components/homme/src/theta-l_kokkos/cxx/ForcingFunctor.hpp
+index 00fa1de..47bba4d 100644
+--- a/components/homme/src/theta-l_kokkos/cxx/ForcingFunctor.hpp
++++ b/components/homme/src/theta-l_kokkos/cxx/ForcingFunctor.hpp
+@@ -246,6 +246,7 @@ public:
+     m_adjustment = adjustment;
+ 
+     m_moist = use_moisture;
++    m_wl = Context::singleton().get<SimulationParams>().water_loading;
+ 
+     Kokkos::parallel_for("temperature, NH perturb press, FQps",m_policy_tracers_pre,*this);
+     Kokkos::fence();
+@@ -332,16 +333,15 @@ public:
+         });
+       }
+ 
+-      // Compute Rstar
++      // Compute Rstar from the dry-air mass fraction. Rstar first holds q_dry, then
++      // R* (computed in place). If not moist, qsize might be 0, so Q is not accessed.
+       auto Rstar = Homme::subview(m_Rstar,kv.team_idx,igp,jgp);
+-      m_elem_ops.get_R_star (kv, m_moist,
+-                             (m_moist ?
+-                              Homme::subview(m_tracers.Q,kv.ie,0,igp,jgp) :
+-                              // If not moist, qsize might be 0, so we can't use
+-                              // Q. Use Rstar as an unused argument in its
+-                              // place.
+-                              Rstar),
+-                             Rstar);
++      auto q_old = [&](const int iq, const int ilev)->Scalar {
++        return m_tracers.Q(kv.ie,iq,igp,jgp,ilev);
++      };
++      auto qv_old = [&](const int ilev)->Scalar { return q_old(0,ilev); };
++      m_elem_ops.get_q_dry (kv, m_moist, m_wl, q_old, Rstar);
++      m_elem_ops.get_R_star (kv, m_moist, m_wl, Rstar, qv_old, Rstar);
+ 
+       // Compute temperature
+       auto tn1 = Homme::subview(m_tn1,kv.ie,igp,jgp);
+@@ -351,9 +351,22 @@ public:
+       });
+ 
+       if (m_moist) {
++        // The mass of dp changes with the water species: vapor (tracer 0) and, with
++        // water loading, the condensates. This keeps the dry mass fixed.
++        // Each sum starts from the vapor term, so without condensates it is unchanged.
+         auto fq = Homme::subview(m_tracers.fq,kv.ie,0,igp,jgp);
+         auto q = Homme::subview(m_tracers.Q,kv.ie,0,igp,jgp);
+         auto qdp = Homme::subview(m_tracers.qdp,kv.ie,m_np1_qdp,0,igp,jgp);
++        const int ncond = m_wl.enabled ? m_wl.num_condensates : 0;
++        auto fq_c = [&](const int ic) {
++          return Homme::subview(m_tracers.fq,kv.ie,m_wl.condensate_idx[ic],igp,jgp);
++        };
++        auto q_c = [&](const int ic) {
++          return Homme::subview(m_tracers.Q,kv.ie,m_wl.condensate_idx[ic],igp,jgp);
++        };
++        auto qdp_c = [&](const int ic) {
++          return Homme::subview(m_tracers.qdp,kv.ie,m_np1_qdp,m_wl.condensate_idx[ic],igp,jgp);
++        };
+         auto dp_adj = Homme::subview(m_dp_adj,kv.ie,igp,jgp);
+         if (m_adjustment) {
+           Real added_mass = 0;
+@@ -362,7 +375,11 @@ public:
+             [&](const int &k, Real &accumulator) {
+               const int ilev = k / VECTOR_SIZE;
+               const int ivec = k % VECTOR_SIZE;
+-              accumulator += dp(ilev)[ivec]*(fq(ilev)[ivec]-q(ilev)[ivec]);
++              Real dq = fq(ilev)[ivec]-q(ilev)[ivec];
++              for (int ic=0; ic<ncond; ++ic) {
++                dq += fq_c(ic)(ilev)[ivec]-q_c(ic)(ilev)[ivec];
++              }
++              accumulator += dp(ilev)[ivec]*dq;
+             },added_mass);
+           Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
+             ps += added_mass;
+@@ -370,7 +387,11 @@ public:
+           if (!m_adjust_ps) {
+             Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
+                                 [&](const int ilev) {
+-              dp_adj(ilev) = dp(ilev) + dp(ilev)*(fq(ilev)-q(ilev));
++              Scalar dq = fq(ilev)-q(ilev);
++              for (int ic=0; ic<ncond; ++ic) {
++                dq += fq_c(ic)(ilev)-q_c(ic)(ilev);
++              }
++              dp_adj(ilev) = dp(ilev) + dp(ilev)*dq;
+             });
+           }
+         } else {
+@@ -378,7 +399,11 @@ public:
+           Dispatch<ExecSpace>::parallel_reduce(
+             kv.team, Kokkos::ThreadVectorRange(kv.team, NUM_PHYSICAL_LEV),
+             [&](const int &k, Real &accumulator) {
+-              accumulator += compute_fqdt(k,fq,qdp)/m_dt;
++              Real fqdt = compute_fqdt(k,fq,qdp);
++              for (int ic=0; ic<ncond; ++ic) {
++                fqdt += compute_fqdt(k,fq_c(ic),qdp_c(ic));
++              }
++              accumulator += fqdt/m_dt;
+             },ps_forcing);
+           Kokkos::single(Kokkos::PerThread(kv.team), [&]() {
+             ps += ps_forcing*m_dt;
+@@ -386,7 +411,11 @@ public:
+           if (!m_adjust_ps) {
+             Kokkos::parallel_for(Kokkos::ThreadVectorRange(kv.team,NUM_LEV),
+                                 [&](const int& ilev) {
+-              dp_adj(ilev) = dp(ilev) + compute_fqdt_pack(ilev,fq,qdp);
++              Scalar fqdt = compute_fqdt_pack(ilev,fq,qdp);
++              for (int ic=0; ic<ncond; ++ic) {
++                fqdt += compute_fqdt_pack(ilev,fq_c(ic),qdp_c(ic));
++              }
++              dp_adj(ilev) = dp(ilev) + fqdt;
+             });
+           }
+         }
+@@ -441,19 +470,22 @@ public:
+       const int igp = idx / NP;
+       const int jgp = idx % NP;
+ 
+-      // Compute Rstar
+-      auto Rstar = Homme::subview(m_Rstar,kv.team_idx,igp,jgp);
+-      m_elem_ops.get_R_star (kv, m_moist,
+-                             (m_moist ?
+-                              Homme::subview(m_tracers.Q,kv.ie,0,igp,jgp) :
+-                              Rstar),
+-                             Rstar);
+-
+       auto tn1    = Homme::subview(m_tn1,kv.ie,igp,jgp);
+       auto pnh    = Homme::subview(m_pnh,kv.ie,igp,jgp);
+       auto exner  = Homme::subview(m_exner,kv.ie,igp,jgp);
+       auto dp     = Homme::subview(m_state.m_dp3d,kv.ie,m_np1,igp,jgp);
+       auto dp_adj = Homme::subview(m_dp_adj,kv.ie,igp,jgp);
++
++      // Compute Rstar from the dry-air mass fraction of the updated Q (relative to
++      // dp_adj when moist). Rstar first holds q_dry, then R* (computed in place).
++      // If not moist, qsize might be 0, so Q is not accessed.
++      auto Rstar = Homme::subview(m_Rstar,kv.team_idx,igp,jgp);
++      auto q_new = [&](const int iq, const int ilev)->Scalar {
++        return m_tracers.Q(kv.ie,iq,igp,jgp,ilev);
++      };
++      auto qv_new = [&](const int ilev)->Scalar { return q_new(0,ilev); };
++      m_elem_ops.get_q_dry (kv, m_moist, m_wl, q_new, Rstar);
++      m_elem_ops.get_R_star (kv, m_moist, m_wl, Rstar, qv_new, Rstar);
+       auto ft     = Homme::subview(m_forcing.m_ft,kv.ie,igp,jgp);
+       auto fphi   = Homme::subview(m_forcing.m_fphi,kv.ie,igp,jgp);
+       const Real ps = m_state.m_ps_v(kv.ie,m_np1,igp,jgp);
+@@ -555,6 +587,7 @@ private:
+   int m_np1;
+   int m_np1_qdp;
+   bool m_moist;
++  WaterLoading m_wl;
+   bool m_hydrostatic;
+   bool m_adjustment;
+   bool m_adjust_ps;
+diff --git a/components/homme/src/theta-l_kokkos/cxx/cxx_f90_interface_theta.cpp b/components/homme/src/theta-l_kokkos/cxx/cxx_f90_interface_theta.cpp
+index f6c5a69..1ad46a6 100644
+--- a/components/homme/src/theta-l_kokkos/cxx/cxx_f90_interface_theta.cpp
++++ b/components/homme/src/theta-l_kokkos/cxx/cxx_f90_interface_theta.cpp
+@@ -188,6 +188,20 @@ void init_simulation_params_c (const int& remap_alg, const int& limiter_option,
+ 
+ }
+ 
++void init_water_loading_c (const int& water_loading, const int& num_condensates, const int* condensate_idx)
++{
++  auto& params = Context::singleton().get<SimulationParams>();
++  auto& wl = params.water_loading;
++  Errors::check_option("init_water_loading_c","num_condensates",num_condensates,0,Errors::ComparisonOp::GE);
++  Errors::check_option("init_water_loading_c","num_condensates",num_condensates,
++                       WaterLoading::max_condensates,Errors::ComparisonOp::LE);
++  wl.enabled = (bool)water_loading;
++  wl.num_condensates = num_condensates;
++  for (int i=0; i<num_condensates; ++i) {
++    wl.condensate_idx[i] = condensate_idx[i]-1; // Fortran to C index
++  }
++}
++
+ void init_hvcoord_c (const Real& ps0, CRCPtr& hybrid_am_ptr, CRCPtr& hybrid_ai_ptr,
+                                       CRCPtr& hybrid_bm_ptr, CRCPtr& hybrid_bi_ptr)
+ {
+diff --git a/components/homme/src/theta-l_kokkos/prim_driver_mod.F90 b/components/homme/src/theta-l_kokkos/prim_driver_mod.F90
+index 3a188c8..b358684 100644
+--- a/components/homme/src/theta-l_kokkos/prim_driver_mod.F90
++++ b/components/homme/src/theta-l_kokkos/prim_driver_mod.F90
+@@ -87,7 +87,8 @@ contains
+   subroutine prim_create_c_data_structures (tl, hvcoord, mp)
+     use iso_c_binding, only : c_loc, c_ptr, C_NULL_CHAR
+     use theta_f2c_mod, only : init_reference_element_c, init_simulation_params_c, &
+-                              init_time_level_c, init_hvcoord_c, init_elements_c
++                              init_time_level_c, init_hvcoord_c, init_elements_c, &
++                              init_water_loading_c
+     use time_mod,      only : TimeLevel_t, nsplit
+     use hybvcoord_mod, only : hvcoord_t
+     use control_mod,   only : limiter_option, rsplit, qsplit, tstep_type, statefreq,   &
+@@ -100,7 +101,8 @@ contains
+                               MAX_STRING_LEN, dt_remap_factor, dt_tracer_factor,       &
+                               pgrad_correction, dp3d_thresh, vtheta_thresh,            &
+                               internal_diagnostics_level, do_3d_turbulence,            &
+-                              tom_sponge_start
++                              tom_sponge_start, water_loading, num_condensates,        &
++                              condensate_idx
+     !
+     ! Input(s)
+     !
+@@ -115,6 +117,7 @@ contains
+     character(len=MAX_STRING_LEN), target :: test_name
+ 
+     integer :: disable_diagnostics_int, theta_hydrostatic_mode_int, use_moisture_int, do_3d_turbulence_int
++    integer :: water_loading_int
+ 
+     ! Initialize the C++ reference element structure (i.e., pseudo-spectral deriv matrix and ref element mass matrix)
+     dvv = deriv1%dvv
+@@ -153,6 +156,10 @@ contains
+                                    do_3d_turbulence_int,                                          &
+                                    tom_sponge_start)
+ 
++    water_loading_int = 0
++    if (water_loading) water_loading_int = 1
++    call init_water_loading_c (water_loading_int, num_condensates, condensate_idx)
++
+     ! Initialize time level structure in C++
+     call init_time_level_c(tl%nm1, tl%n0, tl%np1, tl%nstep, tl%nstep0)
+ 
+diff --git a/components/homme/src/theta-l_kokkos/theta_f2c_mod.F90 b/components/homme/src/theta-l_kokkos/theta_f2c_mod.F90
+index 265d6e3..ad03e28 100644
+--- a/components/homme/src/theta-l_kokkos/theta_f2c_mod.F90
++++ b/components/homme/src/theta-l_kokkos/theta_f2c_mod.F90
+@@ -35,6 +35,16 @@ interface
+     real(kind=c_double), intent(in) :: tom_sponge_start
+   end subroutine init_simulation_params_c
+ 
++  ! Copies the condensate water loading parameters to C++ (condensate_idx is 1-based)
++  subroutine init_water_loading_c (water_loading, num_condensates, condensate_idx) bind(c)
++    use iso_c_binding, only: c_int
++    !
++    ! Inputs
++    !
++    integer(kind=c_int), intent(in) :: water_loading, num_condensates
++    integer(kind=c_int), intent(in) :: condensate_idx(*)
++  end subroutine init_water_loading_c
++
+   ! Creates element structures in C++
+   subroutine init_elements_c (nelemd) bind(c)
+     use iso_c_binding, only: c_int
+-- 
+2.43.0
+
