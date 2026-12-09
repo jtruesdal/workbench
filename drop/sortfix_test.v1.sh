@@ -10,6 +10,6 @@ grep -q "homme_cmp_ints" $UNIFY/src/dynamics/se/homme/components/homme/src/share
 cd $UNIFY/cime/scripts || exit 1
 ./create_test ERS_Ln9.ne3pg3_ne3pg3_mt232.FHISTC_LTso.derecho_intel.cam-outfrq9s_thetal \
   --baseline-root /glade/campaign/cesm/community/StormSPEED \
-  --compare cam6_4_219_ss.07_e3sm_intel --test-id ${ID}a --queue main
+  --compare cam6_4_219_ss.07_e3sm_intel --test-id ${ID}a
 ./create_test SMS_Ln9.ne3pg3_ne3pg3_mt232.FHISTC_LTso.derecho_nvhpc.cam-outfrq9s_thetal \
-  --test-id ${ID}b --queue main
+  --test-id ${ID}b
