@@ -1,0 +1,521 @@
+From c314f4ea5720ea4b7c9fc827d5ff2903ff09df1e Mon Sep 17 00:00:00 2001
+From: jtruesdal <jtruesdal@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:06:57 +0000
+Subject: [PATCH] PPE: quickstart with the TOML workflow and PPE design;
+ ppe_noise_v7, ppe_control_v2, hist_bfb_v1
+
+From the TOML smoke test on a CAMIOP base (PPE.smoke.004, Manus, 1 day): the workflow
+works unchanged (m0000 bit-for-bit with the base) once the base writes Nudge_T/Nudge_Q
+every step and the analysis reads that tape only.
+
+- ppe_noise_v7.sh: v6 + Nudge_T, Nudge_Q on tape 2 (output only)
+- ppe_control_v2.sh: v1 using ppe_noise_v7.sh
+- hist_bfb_v1.py: exact comparison of the CAM history files of two run directories
+- PPE_QUICKSTART.md: extraction with camiop_extract_v8.py and its cost; step 5, the TOML
+  workflow on a step-2 base (config paths, tape, checks); step 6, how to design and run a
+  PPE (parameters and members, noise floor, member and aerosol spin-up, windows, columns,
+  metrics, cost), from the measurements in PPE_DESIGN_FINDINGS.md
+---
+ tools/ppe/PPE_QUICKSTART.md         | 158 ++++++++++++++++++++++++----
+ tools/ppe/scripts/README.md         |   3 +
+ tools/ppe/scripts/hist_bfb_v1.py    |  32 ++++++
+ tools/ppe/scripts/ppe_control_v2.sh |  34 ++++++
+ tools/ppe/scripts/ppe_noise_v7.sh   | 157 +++++++++++++++++++++++++++
+ 5 files changed, 365 insertions(+), 19 deletions(-)
+ create mode 100755 tools/ppe/scripts/hist_bfb_v1.py
+ create mode 100755 tools/ppe/scripts/ppe_control_v2.sh
+ create mode 100644 tools/ppe/scripts/ppe_noise_v7.sh
+
+diff --git a/tools/ppe/PPE_QUICKSTART.md b/tools/ppe/PPE_QUICKSTART.md
+index ef12f6654..625a532e1 100644
+--- a/tools/ppe/PPE_QUICKSTART.md
++++ b/tools/ppe/PPE_QUICKSTART.md
+@@ -4,16 +4,28 @@ From nothing to an analyzed ensemble at one or more columns, using the global CA
+ (`PPE.prod.2002`) and the fast input data. Steps marked **(tested)** were run as written; the others
+ are new. Background and results: `PPE_GUIDE.md`, `PPE_DESIGN_FINDINGS.md`; runs: `PPE_RUNS.md`.
+ 
+-## 0. Setup (Derecho, tcsh)
++There are two ways to build an ensemble, and they share steps 0-3:
++
++- **scripted members** (step 4): one CIME case per member (`--keepexe` clones), for noise-floor members and
++  single parameter changes;
++- **the TOML workflow** (step 5): one built base case, members as plain run directories with patched
++  namelists, a Latin hypercube over many parameters, metrics from the nudging tendencies. This is the
++  workflow for a parameter ensemble.
++
++Step 6 lays out how to design and run a PPE with either.
++
++## 0. Setup (Derecho)
+ 
+ ```
+ source ~/workbench/scam_env.csh           # or: module load conda; conda activate scamppe
+-set S = /glade/campaign/cgd/amp/jet/collections/cam6_4_207_compassdev.102726/tools/ppe/scripts
+ ```
+ 
+ - Code: branch `compassdev` of `jtruesdal/CAM-1` (SCAM column search, exact CAMIOP replay, SCAM restarts).
+-- Builds go through `qcmd`; scripts and checks need the `scamppe` Python environment (netCDF4, numpy).
+-- Cases are created in `/glade/campaign/cgd/amp/jet/cases`; runs write to scratch.
++- Builds go through `qcmd`; scripts and checks need the `scamppe` Python environment (netCDF4, numpy,
++  xarray). Below, `$S` is `.../cam6_4_207_compassdev.102726/tools/ppe/scripts` and `$T` is
++  `.../tools/ppe`; in bash use `S=...`, in tcsh `set S = ...`, or write the paths out.
++- Cases are created in `/glade/campaign/cgd/amp/jet/cases`; runs write to scratch
++  (`/glade/derecho/scratch/jet/<case>/run`, executable in `.../<case>/bld/cesm.exe`).
+ 
+ ## 1. The forcing data
+ 
+@@ -23,20 +35,27 @@ initial file on the 1st of every month. Its global files are in
+ (see its `README.md`). SCAM reads one file holding the columns it needs:
+ 
+ - the 101 reference columns for 2002: `PPE.prod.2002.ref2002.camiop.nc` (`scripts/sites_reference_v2.txt`
+-  lists the IDs, names and groups);
++  lists the IDs, names and groups; `REFERENCE_COLUMNS.md` describes them);
+ - or a file for other columns or days, from the global files **(tested)**:
+ 
+ ```
+-camiop_extract_v5.py PPE.prod.2002 OUTDIR --run RUNDIR --ids 4,6 --combined NAME
++camiop_extract_v8.py PPE.prod.2002 OUTDIR --run RUNDIR --ids 4,6 --combined NAME
+ ```
+ 
+ `--run` may be a directory of links to the days you need; each column is written once and the file
+ records `site_columns = "ID:name:column;…"`, so a case selects its column with `--site ID`.
+ 
++Extraction cost (Derecho, 2026-12-09): the global file of a day is 25 GB and has to be read whole; v8
++reads it sequentially, **~23-31 s per day** in one process on a `develop` node, so a year takes
++**~2.5-3 h** (use `qcmd -l walltime=05:00:00`; the default `qcmd` queue allows 6 h). Several workers on
++one node do not help (`--workers 32`: less throughput than one process); leave `--workers` at 1. The
++script refuses truncated daily files. Earlier versions: v5 hangs for hours on large outputs, v6/v7 read
++2.35 times slower.
++
+ ## 2. A base case and the exactness check (tested)
+ 
+ ```
+-bash $S/ppe_noise_v6.sh base PPE.mine.004 FORCING.nc PPE.prod.2002 2002-01-01 2 --site 4
++bash $S/ppe_noise_v7.sh base PPE.mine.004 FORCING.nc PPE.prod.2002 2002-01-01 2 --site 4
+ qcmd -A P93300042 -l walltime=01:00:00 -- bash -c "cd /glade/campaign/cgd/amp/jet/cases/PPE.mine.004 && ./case.build | tail -n 1 && ./case.submit | tail -n 1"
+ python3 $S/scam_diffs_v3.py PPE.mine.004
+ ```
+@@ -44,6 +63,8 @@ python3 $S/scam_diffs_v3.py PPE.mine.004
+ Check after setup: the script compares the case's `atm_in`/`lnd_in` with `PPE.prod.2002`'s; the only
+ difference allowed is `write_camiop`. After the run, `scam_diffs_v3.py` must report
+ `first nonzero difference: never` (TDIFF = QDIFF = 0): the column replays the 3-D run exactly.
++History: tape 1 (`h0a`) daily means of the PPE metrics, tape 2 (`h1i`) every step: T, Q, TDIFF, QDIFF and,
++from v7 on, `Nudge_T`, `Nudge_Q` (what the TOML analysis reads). A 1-day run takes under a minute.
+ 
+ ## 3. Starting later than 2002-01-01
+ 
+@@ -52,19 +73,19 @@ SCAM is exact only from the forcing run's start. For later dates, run a **contro
+ restarts are bit-for-bit, tested):
+ 
+ ```
+-bash $S/ppe_control_v1.sh PPE.ctl2002 FORCING.nc PPE.prod.2002 2002-01-01 12 4 1 6
++bash $S/ppe_control_v2.sh PPE.ctl2002 FORCING.nc PPE.prod.2002 2002-01-01 12 4 1 6
+ ```
+ 
+ (Build the first case, `PPE.ctl2002.004`, through `qcmd`; the others are `--keepexe` clones.) Do not start
+ from a monthly `cam.i`: it holds the post-physics state, and the column is off by a few tenths of a
+-kelvin for ~3 days.
++kelvin for ~3 days. Branching TOML members from a control's restarts is not supported yet (step 5).
+ 
+-## 4. Members
++## 4. Scripted members
+ 
+ A member is a `--keepexe` clone of the base that differs only in its namelist:
+ 
+ ```
+-bash $S/ppe_noise_v6.sh member PPE.mine.004 PPE.mine.004.m01 0.0 --site 4
++bash $S/ppe_noise_v7.sh member PPE.mine.004 PPE.mine.004.m01 0.0 --site 4
+ echo "zmconv_c0_ocn = 0.0045" >> /glade/campaign/cgd/amp/jet/cases/PPE.mine.004.m01/user_nl_cam
+ ```
+ 
+@@ -73,15 +94,110 @@ echo "zmconv_c0_ocn = 0.0045" >> /glade/campaign/cgd/amp/jet/cases/PPE.mine.004.
+   needs its own base;
+ - one executable serves every column: `--site ID` changes only `PTS_LAT`/`PTS_LON`.
+ 
+-## 5. Analysis
++## 5. The TOML workflow (tested: smoke test, 2026-12-09)
++
++The base is a step-2 case that has run once (its run directory holds the namelists the members copy, and
++its output is the reference for `m0000`). One configuration file per experiment and column; start from
++`$T/ppe_config.example.toml`. For a step-2 base the paths are:
+ 
+-- noise floor from `pertlim` members **(tested)**: `noise_floor_v1.py BASE --members PREFIX --skip-days 1`;
+-- metrics from the nudging tendencies: `tools/ppe/ppe_analyze.py CONFIG` (`Nudge_T` in K/day,
+-  `Nudge_Q` in g/kg/day): the time mean (systematic error) and RMS profiles, mass-weighted over
+-  100-1000 hPa, each relative to the default member (`PPE_GUIDE.md` §7.5; config example
+-  `ppe_config.example.toml`).
++```
++case        = "/glade/campaign/cgd/amp/jet/cases/PPE.mine.004"
++base_rundir = "/glade/derecho/scratch/jet/PPE.mine.004/run"
++exe         = "/glade/derecho/scratch/jet/PPE.mine.004/bld/cesm.exe"
++env_file    = "/glade/campaign/cgd/amp/jet/cases/PPE.mine.004/.env_mach_specific.sh"
++ppe_root    = "/glade/derecho/scratch/<you>/scam_ppe/<experiment>/<column>"
++
++[analysis]
++tape = "h1i"           # required for ppe_noise_v7 bases: Nudge_T is also on h0a (daily means)
++```
++
++Then:
++
++```
++python3 $T/ppe_sample.py CONFIG       # members.csv: m0000 (the base's values) + Latin hypercube
++python3 $T/ppe_setup.py CONFIG        # one directory per member; "N rundir paths rewritten" must be > 0
++python3 $T/ppe_run.py CONFIG --name NAME
++qsub <ppe_root>/NAME.pbs               # members run in parallel; DONE or FAILED in each directory
++python3 $S/hist_bfb_v1.py <base run dir> <ppe_root>/m0000    # must print == BFB
++python3 $T/ppe_analyze.py CONFIG      # ppe_metrics.nc and a table relative to m0000
++```
+ 
+-## 6. Interpreting the results
++- A parameter can be varied only if it appears exactly once in the base's `atm_in` (`ppe_setup.py` stops
++  otherwise): check with `grep -i NAME <base run dir>/atm_in`. CAM's build-namelist writes the ZM,
++  CLUBB and MG defaults there (checked for `zmconv_c0_ocn` and `zmconv_ke`; check the others once).
++- `[run]`: on Derecho a small ensemble fits the `develop` queue (`queue = "develop"`, `ncpus` = members
++  at once, `mem`); a large one uses `main` (128 cores). Each member's `time.txt` records its run time
++  and peak memory: check it on a small ensemble before setting `max_parallel` for a large one.
++- `[run] stop` overrides the run length of every member (in `nuopc.runconfig`); the base's run length
++  and start date are the default. Members start at the base's start date.
++- Members write their output next to their namelists; `cesm.log` and `atm.log` explain a FAILED member.
++
++## 6. Designing and running a PPE
++
++Recommendations from the measurements so far (`PPE_DESIGN_FINDINGS.md` §3, §4.3, §6). Numbers in
++brackets are what was measured or used; the rest are starting points to revise as results come in.
++
++**Parameters and members.**
++
++- First wave: a Latin hypercube over **5-8 parameters** that act on the fast physics (ZM convection,
++  CLUBB, MG microphysics; ranges from Eidhammer et al. 2024, as in the example configuration), about
++  **10 members per parameter** plus `m0000` (`PPE_GUIDE.md` §7.3; e.g. 60-80 members for 7 parameters).
++  All 11 parameters of the example configuration need ~110 members.
++- Log-scale parameters spanning an order of magnitude or more (`scale = "log"`); the rest linear.
++- One member per parameter set is enough for precipitation, surface fluxes, cloud cover, OLR and the
++  T/Q nudging tendencies: their noise is a few percent of the day-to-day variability or less
++  [PRECT 0.005, LHFLX 0.004, CLDTOT 0.031, FLNT 0.045]. **TOA shortwave** is the exception [0.215]:
++  average over days or run 2-3 members per set if FSNT matters.
++- Later waves: sample only the region not ruled out by history matching (`PPE_GUIDE.md` §7.8).
++
++**Noise floor.** With every experiment and column, run **4-8 `pertlim` members** [8 at Manus,
++`pertlim` 5e-15 to 3e-14] (step 4) and compute the floor with `noise_floor_v1.py` over the same days as the
++analysis. The noise is regime-dependent (large in convective periods, near zero in suppressed ones) and
++largest at the top of the boundary layer (~890 hPa); a parameter effect counts only where it is clearly
++above the floor for the same days.
++
++**Spin-up and analysis window.**
++
++- **Member spin-up: 1 day.** Members diverge to the noise floor within a day, and the nudging balance
++  (tau = 6 h) is set within a few tau. Use `spinup_hours = 24`.
++- **Aerosols: skip January.** The forcing run starts on 2002-01-01, and its aerosols spin up over 3-5
++  weeks (Aitken mode longer). Analyze from **February** on, from **mid-February** for aerosol-sensitive
++  work. Until members can branch from a control's restarts (step 3), a TOML experiment runs from
++  2002-01-01 and skips January in the analysis: `spinup_hours = 744` (to Feb 1) or `1080` (to Feb 15).
++- **Within a member, aerosols evolve freely.** A parameter that changes precipitation changes wet removal,
++  and the member's aerosols drift from the 3-D column's over weeks. Undecided (`PPE_DESIGN_FINDINGS.md`
++  §4.3): relax the aerosols to the forcing column (`scm_relaxation`) to isolate the fast physics, or let
++  them evolve. Until it is decided, keep analysis windows to **~1 month** and say which was used.
++- **Window length:** about a month per window samples several convective and suppressed periods; use
++  windows in different seasons for the annual cycle (the 2002 forcing covers the year).
++
++**Columns.**
++
++- Each column is its own base case (a `--keepexe` clone with `--site ID`, run once) and its own
++  `ppe_root`; use the same `[params]` and `seed`, so every column has the same members.
++- Start with the ARM sites (group A, IDs 1-7: SGP, North Slope, Manus, Nauru, Darwin, Eastern North
++  Atlantic) for training, and keep columns of the same regimes from groups C and D for validation
++  (`REFERENCE_COLUMNS.md`: split training and validation within each regime).
++- Land columns (SGP, Darwin) have slower surface fluxes (weeks); the noise floor there is not measured yet.
++
++**Metrics and analysis.**
++
++- Primary: `Nudge_T` and `Nudge_Q` from the every-step tape. With 6-hour nudging a physics change ΔF
++  shows up almost entirely as −ΔF in the nudging tendency, while the state moves only ~ΔF·tau. Wind
++  nudging tendencies are zero in replay (winds come from the forcing) and are not a metric.
++- `ppe_analyze.py`: per member, the mass-weighted `bias` (systematic correction) and `tot` (total
++  correction) over 100-1000 hPa, relative to `m0000`; per-level profiles in `ppe_metrics.nc`.
++- Detectable in a single member's daily mean: roughly **≥0.1-0.15 K/day** near the top of the boundary
++  layer, much less aloft; averaging N days lowers the noise by about √N.
++- Not yet in the tools: aggregation over columns and windows, the noise floor as a per-metric
++  uncertainty, emulators and history matching (`PPE_GUIDE.md` §7.5-7.8). Nudging metrics can reward
++  compensating errors: also compare precipitation, cloud and radiation with observations (§7.6).
++
++**Cost.** A SCAM member runs a model day in seconds [1-day smoke base: 18 s CPU including startup]; a
++month per member is minutes, so ensembles of ~100 members × several columns × a few windows fit in a few
++node-hours. The extraction (step 1) and the controls (step 3) are the slow parts.
++
++## 7. Interpreting the results
+ 
+ - A parameter change matters only where it exceeds the noise floor: over days 2-30 the spread of
+   `pertlim` members relative to the day-to-day variability is 0.005 (PRECT), 0.004 (LHFLX), 0.011 (SHFLX),
+@@ -92,10 +208,14 @@ echo "zmconv_c0_ocn = 0.0045" >> /glade/campaign/cgd/amp/jet/cases/PPE.mine.004.
+   aerosol-sensitive work.
+ - Within a member, aerosols evolve freely unless relaxed to the 3-D column (§4.3 of the findings).
+ 
+-## 7. Checklist when something is off
++## 8. Checklist when something is off
+ 
+ - Not exact from step 0: the case's inputs differ from the forcing run's (compare `atm_in`/`lnd_in`;
+   common causes: `Model_Times_Per_Day`, `ext_frc_specifier`, `finidat`/`use_init_interp`).
+ - Not exact after a mid-run start: started from a `cam.i` instead of a control's restart.
+ - Land column with an ocean-only result (or the reverse): the column's surface fractions come from
+   the meshes (`PTS_DOMAINFILE = mesh`); check `PTS_LAT`/`PTS_LON` and the `--site` ID.
++- TOML `m0000` not BFB with the base: a file the run needs is not copied into the member directories
++  (`RUN_FILES` in `ppe_common.py`), or the base's run directory changed after the base run.
++- `ppe_analyze.py` stops with "Nudge_T is on tapes h0a, h1i": set `[analysis] tape = "h1i"`.
++- `ppe_setup.py` stops with "expected exactly one": the parameter is not in the base's `atm_in` (or twice).
+diff --git a/tools/ppe/scripts/README.md b/tools/ppe/scripts/README.md
+index fa8f6fbc9..cdca3a2c8 100644
+--- a/tools/ppe/scripts/README.md
++++ b/tools/ppe/scripts/README.md
+@@ -51,6 +51,9 @@ code that produced its results. The md5 sums identify the copies that were run o
+ | `camiop_extract_v6.py` | v5 writing netCDF-4 classic, converted to 64-bit offset with `nccopy` at the end: v5 spent hours defining a large fixed-time output (each definition moved all allocated data); prints seconds per daily file | production (ref2002) | `29d235508535f1a31740a8f21b670f28` |
+ | `camiop_extract_v7.py` | v6 + `--workers N`: N processes read and cut daily files, the main process writes in day order (same output); stops on truncated daily files (they read as zeros) and on default-fill values | later years | `c913631d6d35c77c98144813bad323fd` |
+ | `camiop_extract_v8.py` | v7 + `--read records` (default): each daily file read record by record, i.e. sequentially (v7 read each variable across all records); `--read variables` keeps v7's order. A worker killed by the system stops the run instead of hanging it | later years | `1ef742b3e7776402d8eeafbaaed7d6ec` |
++| `ppe_noise_v7.sh` | v6 + `Nudge_T`/`Nudge_Q` every step on tape 2, so a base serves the TOML workflow (`[analysis] tape = "h1i"`) | smoke test, production | `816f9974558d48de3f4fb0a9ec6a8dda` |
++| `ppe_control_v2.sh` | v1 with cases from `ppe_noise_v7.sh` (controls can be TOML bases) | production | `28968eaaf129b804a04a8ca29a3484c3` |
++| `hist_bfb_v1.py` | exact comparison of the CAM history files of two run directories (TOML `m0000` against its base) | smoke test | `bd14e50caeadbc2f81a2a2597e6cf95f` |
+ 
+ Paths inside the scripts (`CAMROOT`, `CASES`, scratch, the fast mirror) are Derecho's and the user's; adapt
+ them when running elsewhere. Scripts that write output take their output location as an argument.
+diff --git a/tools/ppe/scripts/hist_bfb_v1.py b/tools/ppe/scripts/hist_bfb_v1.py
+new file mode 100755
+index 000000000..ed3e6ab04
+--- /dev/null
++++ b/tools/ppe/scripts/hist_bfb_v1.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++"""hist_bfb_v1.py DIR_A DIR_B
++
++Compare every numeric variable of the CAM history files (*.cam.h*.nc) in DIR_A with the files of the same
++name in DIR_B, exactly. Prints one line per file and == BFB or == NOT BFB. Used to check that a TOML
++member m0000 reproduces its base case bit for bit.
++"""
++import glob, os, sys
++import numpy as np
++from netCDF4 import Dataset
++a, b = sys.argv[1], sys.argv[2]
++names = sorted(os.path.basename(f) for f in glob.glob(os.path.join(a, '*.cam.h*.nc')))
++if not names:
++    sys.exit('no CAM history files in ' + a)
++bad = 0
++for n in names:
++    fb = os.path.join(b, n)
++    if not os.path.exists(fb):
++        print('missing in second dir:', n); bad += 1; continue
++    da, db = Dataset(os.path.join(a, n)), Dataset(fb)
++    da.set_auto_mask(False); db.set_auto_mask(False)
++    nv, nd = 0, []
++    for v in da.variables:
++        if da[v].dtype.kind not in 'fiu' or v not in db.variables:
++            continue
++        x, y = da[v][...], db[v][...]
++        nv += 1
++        if not (x.shape == y.shape and np.array_equal(x, y)):
++            nd.append(v)
++    print(n, ':', nv, 'variables,', 'identical' if not nd else 'DIFFER: ' + ' '.join(nd[:12]))
++    bad += len(nd) > 0
++print('== BFB' if bad == 0 else '== NOT BFB in ' + str(bad) + ' file(s)')
+diff --git a/tools/ppe/scripts/ppe_control_v2.sh b/tools/ppe/scripts/ppe_control_v2.sh
+new file mode 100755
+index 000000000..1d311399c
+--- /dev/null
++++ b/tools/ppe/scripts/ppe_control_v2.sh
+@@ -0,0 +1,34 @@
++#!/bin/bash
++# ppe_control_v2.sh PREFIX FORCING FORCING_CASE START MONTHS ID [ID ...]
++#
++# One SCAM control run per reference column ID: from START (the forcing run's start, so the replay
++# is exact) for MONTHS months in one job, with a restart on the 1st of every month. Members branch
++# from these restarts (SCAM restarts are bit-for-bit). Cases are PREFIX.<ID, 3 digits>.
++#
++# v2: cases from ppe_noise_v7.sh (Nudge_T/Nudge_Q every step on tape 2), so a control can also serve as
++# the base of a TOML ensemble.
++#
++# The first ID's case is the base (ppe_noise_v7.sh base, --site ID); build it through qcmd. The
++# others are keepexe clones of it (ppe_noise_v7.sh member, pertlim 0, --site ID).
++#
++#   ppe_control_v2.sh PPE.ctl2002 /glade/.../PPE.prod.2002.ref2002.camiop.nc PPE.prod.2002 2002-01-01 12 4 1 6
++set -e
++HERE=$(cd "$(dirname "$0")" && pwd)
++CASES=/glade/campaign/cgd/amp/jet/cases
++prefix=${1:?PREFIX}; forcing=${2:?FORCING}; fcase=${3:?FORCING_CASE}; start=${4:?START}
++months=${5:?MONTHS}; shift 5
++[ $# -gt 0 ] || { echo "ppe_control_v2.sh: no IDs" >&2; exit 1; }
++
++name() { printf '%s.%03d' "$prefix" "$1"; }
++base=$(name "$1")
++bash "$HERE/ppe_noise_v7.sh" base "$base" "$forcing" "$fcase" "$start" 1 --site "$1"
++cd "$CASES/$base"
++wall=$(printf '%02d:00:00' $(( (months * 20 + 59) / 60 + 1 )))
++./xmlchange STOP_OPTION=nmonths,STOP_N="$months",REST_OPTION=nmonths,REST_N=1,RESUBMIT=0
++./xmlchange JOB_WALLCLOCK_TIME="$wall" --subgroup case.run
++shift
++for id in "$@"; do
++    bash "$HERE/ppe_noise_v7.sh" member "$base" "$(name "$id")" 0.0 --site "$id"
++done
++echo "== controls: $base (build it) $(for id in "$@"; do printf '%s ' "$(name "$id")"; done)"
++echo "== each: STOP_N=$months months, monthly restarts, wallclock $wall"
+diff --git a/tools/ppe/scripts/ppe_noise_v7.sh b/tools/ppe/scripts/ppe_noise_v7.sh
+new file mode 100644
+index 000000000..ee7b4fe89
+--- /dev/null
++++ b/tools/ppe/scripts/ppe_noise_v7.sh
+@@ -0,0 +1,157 @@
++#!/bin/bash
++# ppe_noise_v7.sh -- SCAM cases for the PPE (noise floor, controls, TOML bases), historical configuration
++#
++#   v7: tape 2 (every step) also holds Nudge_T and Nudge_Q, so a base works with the TOML workflow
++#       (ppe_sample/setup/run/analyze.py; set [analysis] tape = "h1i"). Same run otherwise (output only).
++#   ppe_noise_v7.sh base   NAME FORCING FORCING_CASE START STOP_DAYS [--debug] [--pts LAT:LON]
++#                          [--ncdata FILE] [--finidat FILE]
++#   v6: --site ID picks the column of reference entry ID in a combined forcing file (its site_columns
++#       attribute, from camiop_extract_v5.py): PTS_LAT/PTS_LON = that column's lat_d/lon_d; also for members.
++#   v5: --pts picks the column of a multi-column forcing file (default: the file's first column);
++#       --ncdata/--finidat start the member from another state than the forcing case's initial files,
++#       e.g. mid-run: ncdata = the forcing run's global CAMIOP file of the start day, finidat = its CLM
++#       restart of that date (read with the forcing case's interpolation settings).
++#       SCAM base case from the standard compset HIST_CAM60%SCAMCAMFRC_..._SESP at ne30 (CAM's files
++#       give -scam camfrc, one task, PTS_DOMAINFILE=mesh and the ne3 container), replaying FORCING (a
++#       site file from camiop_extract) at that file's column.  Copied from FORCING_CASE (the 3-D run
++#       that wrote the forcing) so the column reads the same inputs: ncdata, CLM finidat,
++#       ext_frc_specifier, the ERA5 nudging settings, ROF/GLC coupling.  Fast input data, premium,
++#       no archiving.  History: tape 1 daily means (PPE metrics), tape 2 every step (T, Q, TDIFF,
++#       QDIFF).  After setup it compares the case's atm_in and lnd_in with FORCING_CASE's and prints
++#       every difference other than the expected ones.  Optimized unless --debug.  Not built.
++#   ppe_noise_v7.sh member BASE NAME PERTLIM [--pts LAT:LON | --site ID]
++#       (--pts: the same member at another column of the forcing file: only PTS_LAT/PTS_LON change)
++#       --keepexe clone of BASE with pertlim = PERTLIM (0 = unperturbed).
++#
++# Example: ppe_noise_v7.sh base PPE.nf.manus /glade/derecho/scratch/jet/ppe_camiop_sites/PPE.hist.2002-08-25.A.manus.camiop.nc PPE.hist.2002-08-25.A 2002-08-25 30
++#          ppe_noise_v7.sh member PPE.nf.manus PPE.nf.manus.p01 1.0e-14
++set -e
++CAMROOT=/glade/campaign/cgd/amp/jet/collections/cam6_4_207_compassdev.102726
++CASES=/glade/campaign/cgd/amp/jet/cases
++FAST=/glade/campaign/cgd/amp/jet/inputdata_fast
++PROJECT=P93300042
++COMPSET=HIST_CAM60%SCAMCAMFRC_CLM50%SP_CICE%PRES_DOCN%DOM_SROF_SGLC_SWAV_SESP
++mode=${1:?usage: ppe_noise_v7.sh base NAME FORCING FORCING_CASE START STOP_DAYS [--debug] | member BASE NAME PERTLIM}
++shift
++
++# one line per namelist variable (list values joined), sorted; expected differences left out
++norm() {
++    awk '/^[[:space:]]*!/{next} /^[[:space:]]*&/{next} /^[[:space:]]*\//{next} /=/{if (l!="") print l; l=$0; next} {l=l" "$0} END{if (l!="") print l}' "$1" |
++    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*=[[:space:]]*/ = /' -e 's/[[:space:]][[:space:]]*/ /g' |
++    grep -v -i -E "^(${2}) " | sort
++}
++# PTS_LAT:PTS_LON of reference entry ID in a combined forcing file
++site_pts() {
++    python3 -c "
++import sys
++from netCDF4 import Dataset
++d = Dataset('$1'); sc = getattr(d, 'site_columns', '')
++m = [e.split(':') for e in sc.split(';') if e.split(':')[0] == '$2']
++if not m: sys.exit('ID $2 not in site_columns of $1')
++k = int(m[0][2]); v = 'lat_d' if 'lat_d' in d.variables else 'lat'; w = 'lon_d' if 'lon_d' in d.variables else 'lon'
++print(repr(float(d[v][k])) + ':' + repr(float(d[w][k])))"
++}
++# a namelist variable's entry (all its lines) from a namelist file
++entry() {
++    awk -v n="$2" 'tolower($0) ~ "^[[:space:]]*"n"[[:space:]]*=" {p=1; print; next} p && /^[[:space:]]*[a-z_0-9]+[[:space:]]*=/{p=0} p && /^[[:space:]]*\//{p=0} p{print}' "$1"
++}
++show() {
++    echo "== $(basename $PWD)"
++    ./xmlquery COMPSET,CAM_CONFIG_OPTS,CAM_NML_USE_CASE,DEBUG,RUN_STARTDATE,STOP_N,PTS_LAT,PTS_LON,PTS_DOMAINFILE,NTASKS_ATM,JOB_PRIORITY \
++        --subgroup case.run 2>/dev/null | grep -E '^\s+[A-Z_]+:' || true
++    grep -h -i -E '^\s*(iopfile|pertlim|nudge_model|scm_use_3dfrc|scm_relaxation|ncdata)\s*=' CaseDocs/atm_in
++    grep -h -i -E '^\s*(finidat|use_init_interp|init_interp_method)\s*=' CaseDocs/lnd_in
++}
++
++if [ "$mode" = base ]; then
++    name=${1:?NAME}; forcing=${2:?FORCING}; fcase=${3:?FORCING_CASE}; start=${4:?START}; ndays=${5:?STOP_DAYS}; debug=FALSE
++    shift 5; pts=""; nc=""; fini=""
++    while [ $# -gt 0 ]; do
++        case "$1" in
++            --debug) debug=TRUE; shift ;;
++            --pts) pts=$2; shift 2 ;;
++            --site) pts=$(site_pts "$forcing" "$2") || exit 1; shift 2 ;;
++            --ncdata) nc=$2; shift 2 ;;
++            --finidat) fini=$2; shift 2 ;;
++            *) echo "unknown option $1"; exit 1 ;;
++        esac
++    done
++    for f in $nc $fini; do [ -f "$f" ] || { echo "no file $f"; exit 1; }; done
++    F=$CASES/$fcase
++    [ -f "$forcing" ] || { echo "no forcing file $forcing"; exit 1; }
++    [ -f "$F/CaseDocs/atm_in" ] || { echo "no forcing case namelist $F/CaseDocs/atm_in"; exit 1; }
++    read plat plon < <(python3 -c "
++from netCDF4 import Dataset
++d = Dataset('$forcing')
++v = 'lat_d' if 'lat_d' in d.variables else 'lat'
++w = 'lon_d' if 'lon_d' in d.variables else 'lon'
++print(repr(float(d[v][:].ravel()[0])), repr(float(d[w][:].ravel()[0])))")
++    [ -n "$pts" ] && { plat=${pts%%:*}; plon=${pts#*:}; }
++    C=$CASES/$name
++    [ -d "$C" ] && { echo "$C already exists"; exit 1; }
++    "$CAMROOT/cime/scripts/create_newcase" --case "$C" --compset $COMPSET \
++        --res ne30_ne30_mg17 --project $PROJECT --run-unsupported \
++        > "$C.create.log" 2>&1 || { tail -20 "$C.create.log"; exit 1; }
++    cd "$C"
++    ./xmlchange DEBUG=$debug,DIN_LOC_ROOT=$FAST
++    ./xmlchange ROF_NCPL=$(cd $F && ./xmlquery --value ROF_NCPL),GLC_NCPL=$(cd $F && ./xmlquery --value GLC_NCPL)
++    ./xmlchange PTS_LAT=$plat,PTS_LON=$plon
++    ./xmlchange RUN_STARTDATE=$start,START_TOD=0,STOP_OPTION=ndays,STOP_N=$ndays
++    ./xmlchange REST_OPTION=never,DOUT_S=FALSE,JOB_PRIORITY=premium
++    ./xmlchange JOB_WALLCLOCK_TIME=02:00:00 --subgroup case.run
++    {
++    echo "! PPE SCAM case (ppe_noise_v7.sh), replaying $fcase"
++    echo "iopfile              = '$forcing'"
++    echo "scm_cambfb_mode      = .true."
++    echo "scm_use_obs_uv       = .true."
++    echo "scm_relaxation       = .false."
++    echo "scm_use_3dfrc        = .true."
++    echo "scale_dry_air_mass   = 0.0D0"
++    echo "pertlim              = 0.0"
++    echo "! inputs of the forcing case"
++    if [ -n "$nc" ]; then echo "ncdata = '$nc'"; else entry "$F/CaseDocs/atm_in" ncdata; fi
++    entry "$F/CaseDocs/atm_in" ext_frc_specifier
++    echo "! tape 1: daily means of the PPE metrics and the state; tape 2: every step"
++    echo "NDENS    = 1,1"
++    echo "MFILT    = 1000,10000"
++    echo "nhtfrq   = -24,1"
++    echo "fincl1   = 'Nudge_U','Nudge_V','Nudge_T','Nudge_Q','T','Q','U','V','CLOUD','PRECT','CLDTOT','LHFLX','SHFLX','FLNT','FSNT'"
++    echo "fincl2   = 'T','Q','TDIFF','QDIFF','Nudge_T','Nudge_Q'"
++    echo "! ERA5 nudging, as in the forcing case"
++    grep -i -E '^\s*(nudge_|model_times_per_day)' "$F/user_nl_cam"
++    } > user_nl_cam
++    # the land initial state: the forcing case's file, read the same way (CLM interpolates an initial
++    # file from another grid; setting finidat by hand would otherwise turn that off)
++    { if [ -n "$fini" ]; then echo "finidat = '$fini'"; else entry "$F/CaseDocs/lnd_in" finidat; fi
++      entry "$F/CaseDocs/lnd_in" use_init_interp
++      entry "$F/CaseDocs/lnd_in" init_interp_method
++      printf "hist_nhtfrq = -24\nhist_mfilt  = 1000\n"; } > user_nl_clm
++    ./case.setup > setup.log 2>&1 || { tail -20 setup.log; exit 1; }
++    ./preview_namelists > preview.log 2>&1 || { tail -20 preview.log; exit 1; }
++    show
++    skip='scm_[a-z_0-9]*|iopfile|inithist[a-z_]*|mfilt|nhtfrq|ndens|fincl[0-9a-z_]*|write_nstep0|scale_dry_air_mass|pertlim|se_[a-z_0-9]*|interpolate_[a-z_]*|cam_physics_mesh|bnd_topo|ncdata|history_[a-z_]*|avgflag_pertape'
++    echo "== atm_in differences from $fcase other than the expected ones (< $fcase, > $name):"
++    diff <(norm "$F/CaseDocs/atm_in" "$skip") <(norm CaseDocs/atm_in "$skip") || true
++    echo "== lnd_in differences (< $fcase, > $name):"
++    lskip='hist_[a-z_]*'; [ -n "$fini" ] && lskip='hist_[a-z_]*|finidat'
++    diff <(norm "$F/CaseDocs/lnd_in" "$lskip") <(norm CaseDocs/lnd_in "$lskip") || true
++elif [ "$mode" = member ]; then
++    base=${1:?BASE}; name=${2:?NAME}; pert=${3:?PERTLIM}; pts=""
++    [ "$4" = --pts ] && pts=${5:?LAT:LON}
++    if [ "$4" = --site ]; then
++        f=$(sed -n "s/^ *iopfile *= *'\(.*\)'.*/\1/p" "$CASES/$base/user_nl_cam")
++        pts=$(site_pts "$f" "${5:?ID}") || exit 1
++    fi
++    C=$CASES/$name
++    [ -d "$C" ] && { echo "$C already exists"; exit 1; }
++    "$CAMROOT/cime/scripts/create_clone" --case "$C" --clone "$CASES/$base" --keepexe \
++        --project $PROJECT > "$C.create.log" 2>&1 || { tail -20 "$C.create.log"; exit 1; }
++    cd "$C"
++    sed -i "s/^pertlim *=.*/pertlim              = $pert/" user_nl_cam
++    [ -n "$pts" ] && ./xmlchange PTS_LAT=${pts%%:*},PTS_LON=${pts#*:}
++    ./case.setup > setup.log 2>&1 || { tail -20 setup.log; exit 1; }
++    ./preview_namelists > preview.log 2>&1 || { tail -20 preview.log; exit 1; }
++    show
++else
++    echo "mode must be base or member"; exit 1
++fi
+-- 
+2.43.0
+
