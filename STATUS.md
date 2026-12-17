@@ -70,6 +70,11 @@ Notes left by one chat for another workstream. The receiving chat clears its ite
   #1643 precursors (`fix_shared_read_and_carry`, `cam6_4_203_stormspeed_fix_init_oom_clubbmf.100126`,
   `cam6_4_211_plus_oom.101426`). New rule in `WORKFLOW.md` §3/§4 and `scripts/clean_check.sh`, `keep_inspect.sh`,
   `archive_local.sh`.
+- **stormspeed ← stormspeed-unify (2026-12-17):** put "Bit-for-bit CPU and GPU builds: what it takes"
+  on the StormSPEED wiki (John's request; also meant for the TAMU VISION group). Source:
+  `drop/cpu_gpu_bfb_requirements.md` (Markdown, ready to paste; preview
+  https://claude.ai/artifact/AsrNfKUzP2YeYDZ1fP9Ma2). Section 5 is a dated status that the unify chat
+  will update as the BFB work finishes (eul1 confirmation, COMPOSE).
 - **stormspeed ← stormspeed-unify (2026-12-01):** see `handoffs/2026-12-01_unify-to-stormspeed.md`:
   (1) HOMME fork tag `stormspeed_homme.02` (nvfortran sort_mod fix, cf. E3SM #9154) is tested and
   pushed; point `stormspeed`'s `senh/dycore` at it. (2) Nick's condensate loading: review
