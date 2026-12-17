@@ -1,0 +1,28 @@
+From da797dfac9a0ef534f8413ca13b4cf451aeb76a9 Mon Sep 17 00:00:00 2001
+From: John Truesdale <jet@ucar.edu>
+Date: Thu, 17 Dec 2026 18:13:21 +0000
+Subject: [PATCH] SE-NH: derived_phys: thread-private pdeldry work variables
+
+m, m_cnst and factor_array are written per chunk inside the OpenMP loop
+of derived_phys; declare them private.  Without this, threaded runs depend
+on thread timing (PET threaded vs single-thread comparison failed).
+---
+ src/dynamics/senh/dp_coupling.F90 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/dynamics/senh/dp_coupling.F90 b/src/dynamics/senh/dp_coupling.F90
+index 5f0c475e..837ef303 100644
+--- a/src/dynamics/senh/dp_coupling.F90
++++ b/src/dynamics/senh/dp_coupling.F90
+@@ -498,7 +498,7 @@ CONTAINS
+ !
+ ! Evaluate derived quantities
+ !
+-!$omp parallel do private (lchnk, ncol, k, i, zvirv, pbuf_chnk, errflg, errmsg)
++!$omp parallel do private (lchnk, ncol, k, i, m, m_cnst, factor_array, zvirv, pbuf_chnk, errflg, errmsg)
+     do lchnk = begchunk,endchunk
+        ncol = get_ncols_p(lchnk)
+        do k=1,nlev
+-- 
+2.43.0
+
