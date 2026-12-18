@@ -1,0 +1,16 @@
+#!/bin/bash
+# qbg: run a build (or anything) through qcmd in the background, with its output in a log
+# file, so a keystroke, a closed window or a dropped connection cannot cancel it.
+# Usage:  $WB/scripts/qbg <name> <walltime> <command> [args ...]
+#   e.g.  $WB/scripts/qbg rebuild_eul1 02:00:00 bash ~/inbox/rebuild_cases.v4.sh eul1 eul_bfb
+# Log:    $SCR/qbg_logs/<name>.<yyyymmdd-hhmmss>.log (path printed); follow with tail -f.
+# Derecho: premium priority.  Prints the log path and returns at once.
+set -e
+name=${1:?usage: qbg <name> <walltime> <command> [args ...]}; wall=${2:?walltime, e.g. 02:00:00}; shift 2
+[ $# -gt 0 ] || { echo "qbg: no command"; exit 1; }
+scr=${SCR:-/glade/derecho/scratch/$USER}
+mkdir -p "$scr/qbg_logs"
+log="$scr/qbg_logs/$name.$(date +%Y%m%d-%H%M%S).log"
+nohup qcmd -l job_priority=premium -l walltime="$wall" -- "$@" > "$log" 2>&1 < /dev/null &
+echo "qbg: started (pid $!); log: $log"
+echo "qbg: follow with:  tail -f $log    (qstat -u $USER shows the qcmd job)"

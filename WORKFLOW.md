@@ -59,11 +59,18 @@ running the chats (the user) is the only one who runs commands, commits and push
 - **Git:** `git --no-pager -C $CAMROOT ...`. The AI never pushes, tags or writes
   official baselines; it may prepare commit messages and patches. Patches are
   checked with `git apply --check` against the pushed branch before handing over.
-- **Builds:** never on a login node. Derecho: `qcmd` (in tmux, or backgrounded
-  with `>& log &`; test suites get 5 h). Izumi: a batch job (`echo "cmd" | qsub ...`),
+- **Builds:** never on a login node. Derecho: `qcmd`, **always in the background with a log
+  file**, never attached to the terminal (a Ctrl-C, a closed window or a dropped connection cancels
+  an attached `qcmd` job): `$WB/scripts/qbg <name> <walltime> <command> ...` (premium; prints the
+  log path, `$SCR/qbg_logs/<name>.<time>.log`; follow with `tail -f`). Give the log path and what
+  its last lines should say. Test suites get 5 h. Izumi: a batch job (`echo "cmd" | qsub ...`),
   no additional interactive jobs.
 - **Jobs:** all Derecho jobs and tests run at `job_priority=premium` (`./xmlchange JOB_PRIORITY=premium` before submitting; Derecho refuses to change it with `qalter`, so a queued job must be deleted and resubmitted).
-  Keep walltimes realistic; long requests wait behind reservations.
+  Keep walltimes realistic; long requests wait behind reservations. Short test runs get a short
+  request (`./xmlchange JOB_WALLCLOCK_TIME=00:15:00 --subgroup case.test` for a few-minute run): short
+  jobs backfill much sooner. Set priority and walltime right before `case.submit`; a CIME case reset
+  (rebuilding a test case) clears both. A queued job's walltime can be lowered with
+  `qalter -l walltime=...`.
 - **AI sandbox:** the AI keeps its own clone of the relevant branches, dry-runs
   edits and scripts there, and answers code questions from it instead of asking
   the user to run lookups.
