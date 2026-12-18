@@ -23,7 +23,8 @@
       "Bash(*xmlchange*)",
       "Bash(bash ~/inbox/bfb_debug.v5.sh nl*)",
       "Bash(bash ~/inbox/bfb_debug.v5.sh submit*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh setup*)"
+      "Bash(bash ~/inbox/bfb_debug.v5.sh setup*)",
+      "Bash(*>*)"
     ],
     "allow": [
       "Read",
@@ -44,6 +45,8 @@
       "Bash(bash ~/inbox/bfb_debug.v5.sh hxxdiff*)",
       "Bash(bash ~/inbox/bfb_debug.v5.sh ranks*)",
       "Bash(bash ~/inbox/bfb_debug.v5.sh dumps*)"
-    ]
+    ],
+    "defaultMode": "default",
+    "disableAutoMode": "disable"
   }
 }
