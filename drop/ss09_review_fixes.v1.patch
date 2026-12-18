@@ -1,0 +1,283 @@
+From 559e72e0646860f4c86586ce3ade9cbc4dd89b5d Mon Sep 17 00:00:00 2001
+From: John Truesdale <jet@ucar.edu>
+Date: Fri, 18 Dec 2026 19:37:50 +0000
+Subject: [PATCH] SE-NH: condensates in initial dry mass; restore pressure
+ after diagnostic dme
+
+- dyn_comp.F90 (read_inidat): the water in dp3d is vapor plus, with
+  condensate loading, the condensates of water_species_in_air.  Use it for
+  the dry surface pressure of the dry-mass scaling, the moist-to-dry factor
+  of 'dry' tracers, and the PSDRY-to-moist conversion.  Unchanged for
+  water_species_in_air='Q'.
+- physpkg.F90 (cam, cam7, simple): the SENH diagnostic physics_dme_adjust
+  branch also restores pint, lnpint and rpdel.
+- senh/dycore_budget.F90: remove the liquid/ice skip in the mass budget
+  diagnostics.
+
+From the Copilot review of #119.
+---
+ src/dynamics/senh/dycore_budget.F90 | 13 +----------
+ src/dynamics/senh/dyn_comp.F90      | 34 +++++++++++++++++++----------
+ src/physics/cam/physpkg.F90         |  9 ++++++++
+ src/physics/cam7/physpkg.F90        |  9 ++++++++
+ src/physics/simple/physpkg.F90      |  9 ++++++++
+ 5 files changed, 50 insertions(+), 24 deletions(-)
+
+diff --git a/src/dynamics/senh/dycore_budget.F90 b/src/dynamics/senh/dycore_budget.F90
+index 68814598..78fe5372 100644
+--- a/src/dynamics/senh/dycore_budget.F90
++++ b/src/dynamics/senh/dycore_budget.F90
+@@ -21,9 +21,7 @@ subroutine print_budget(hstwr)
+  use cam_budget,             only: cam_budget_get_global, is_cam_budget, thermo_budget_histfile_num, thermo_budget_history
+  use cam_thermo,             only: thermo_budget_vars_descriptor, thermo_budget_num_vars, thermo_budget_vars_massv,thermo_budget_vars, &
+                                    teidx, seidx, keidx, poidx
+- use air_composition, only: thermodynamic_active_species_liq_num
+- use air_composition, only: thermodynamic_active_species_ice_num
+- !use dimensions_mod,         only: use_cslam
++   !use dimensions_mod,         only: use_cslam
+  use control_mod,            only: ftype
+ 
+   ! arguments
+@@ -425,15 +423,6 @@ subroutine print_budget(hstwr)
+    write(iulog,*)" "
+    do m_cnst=1,thermo_budget_num_vars
+      if (thermo_budget_vars_massv(m_cnst)) then
+-      if ((thermo_budget_vars(m_cnst) .eq. 'WL') .or. (thermo_budget_vars(m_cnst) .eq. 'WI')) then
+-         if(thermodynamic_active_species_liq_num .eq. 0 ) then
+-           write(iulog,*) 'No active liquid species, skipping WL diagnostics'
+-           cycle
+-         else if (thermodynamic_active_species_ice_num .eq. 0) then
+-           write(iulog,*) 'No active ice species, skipping WI diagnostics'
+-           cycle
+-         end if
+-      end if
+        write(iulog,*) thermo_budget_vars_descriptor(m_cnst)
+        write(iulog,*) "------------------------------"
+        call cam_budget_get_global('phBP-phBF',m_cnst,dMdt_efix)
+diff --git a/src/dynamics/senh/dyn_comp.F90 b/src/dynamics/senh/dyn_comp.F90
+index 846aeb25..8cc45180 100644
+--- a/src/dynamics/senh/dyn_comp.F90
++++ b/src/dynamics/senh/dyn_comp.F90
+@@ -963,6 +963,7 @@ subroutine read_inidat(dyn_in)
+   use co2_cycle,               only: co2_implements_cnst, co2_init_cnst
+   use const_init,              only: cnst_init_default
+   use control_mod_cam,         only: initial_total_mass
++  use control_mod,             only: water_loading, num_condensates, condensate_idx, max_condensates
+   use dimensions_mod_cam,      only: cnst_name_gll, cnst_longname_gll
+   use dof_mod,                 only: putUniquePoints
+   use edge_mod,                only : edgevpack_nlyr, edgevunpack_nlyr, edge_g
+@@ -1047,6 +1048,7 @@ subroutine read_inidat(dyn_in)
+     real(r8)              :: ps_mean, psdry_mean, psdry_chk
+     real(r8)              :: dp_dry(np,np,nlev), dp_wet(np,np,nlev)
+     real(r8)              :: qv_old(np,np,nlev)
++    integer               :: nw, wq(1+max_condensates)  ! water tracers in dp3d
+ 
+     tl = 1
+ 
+@@ -1494,16 +1496,24 @@ subroutine read_inidat(dyn_in)
+    nete = nelemd
+    hybrid = hybrid_create(par, 0, 1)
+ 
++   ! water tracers in dp3d: vapor (tracer 1), and the listed condensates with loading
++   nw    = 1
++   wq(1) = 1
++   if (water_loading) then
++      wq(2:1+num_condensates) = condensate_idx(1:num_condensates)
++      nw = 1 + num_condensates
++   end if
++
+    ! A PS (moist) IC carries 'dry' constituents as dry mixing ratios (CAM convention), but
+-   ! theta-l holds all tracers moist.  Convert with physics' dry definition (set_state_pdry):
+-   ! q_moist = q_dry*(1 - qv).  Done before mass scaling, which assumes moist 'dry' tracers.
++   ! theta-l holds all tracers moist.  Convert with the dry definition of pdeldry:
++   ! q_moist = q_dry*(1 - qw), qw = the water in dp3d.  Done before mass scaling, which assumes moist 'dry' tracers.
+    ! PSDRY ICs are converted to moist after the scaling block.
+    if (inic_wet .and. iam < par%nprocs) then
+       do ie = 1, nelemd
+          do m_cnst = 1, qsize
+             if (cnst_type(m_cnst) == 'dry') then
+                elem(ie)%state%Q(:,:,:,m_cnst) = max(qmin(m_cnst), &
+-                    elem(ie)%state%Q(:,:,:,m_cnst)*(1._r8 - elem(ie)%state%Q(:,:,:,1)))
++                    elem(ie)%state%Q(:,:,:,m_cnst)*(1._r8 - sum(elem(ie)%state%Q(:,:,:,wq(1:nw)), dim=4)))
+             end if
+          end do
+       end do
+@@ -1516,7 +1526,7 @@ subroutine read_inidat(dyn_in)
+          ! HOMME's prim_set_mass scales total mass to control_mod%initial_total_mass, which CAM
+          ! never sets.  Scale in the IC's native basis: moist for PS ICs, dry for PSDRY ICs (which
+          ! are converted to moist after this block).  The target is the requested global-mean dry
+-         ! surface pressure plus the global-mean water vapor column (zero in the dry basis), so
++         ! surface pressure plus the global-mean water column (zero in the dry basis), so
+          ! only dry air is scaled.  Wet tracers are rescaled to conserve their mass in either
+          ! basis; dry tracers keep their mixing ratio, as in CAM SE prim_set_dry_mass.
+ 
+@@ -1531,7 +1541,7 @@ subroutine read_inidat(dyn_in)
+             ps_tmp(:,:,ie) = elem(ie)%state%ps_v(:,:,TimeLevel%n0)
+             if (inic_wet) then
+                psdry_tmp(:,:,ie) = elem(ie)%state%ps_v(:,:,TimeLevel%n0) - &
+-                    sum(elem(ie)%state%dp3d(:,:,:,TimeLevel%n0)*elem(ie)%state%Q(:,:,:,1), dim=3)
++                    sum(elem(ie)%state%dp3d(:,:,:,TimeLevel%n0)*sum(elem(ie)%state%Q(:,:,:,wq(1:nw)), dim=4), dim=3)
+             else
+                psdry_tmp(:,:,ie) = elem(ie)%state%ps_v(:,:,TimeLevel%n0)
+             end if
+@@ -1541,7 +1551,7 @@ subroutine read_inidat(dyn_in)
+ 
+          ! 3. guard, set target, scale
+          ! Scale dry air only: total-mass target is the requested global-mean dry ps plus the
+-         ! global-mean water vapor column, which is held fixed by rescaling wet tracers below.
++         ! global-mean water column, which is held fixed by rescaling wet tracers below.
+          if (psdry_mean <= 0._r8) call endrun(subname//' nonpositive global dry surface pressure')
+          initial_total_mass = (scale_dry_air_mass + (ps_mean - psdry_mean)) / g_homme
+ 
+@@ -1554,10 +1564,10 @@ subroutine read_inidat(dyn_in)
+ 
+          ! Conserve mass of 'wet' tracers and dry mixing ratio of 'dry' tracers, as CAM SE
+          ! prim_set_dry_mass does.  In the moist basis, 'dry' tracers are held as moist Q, so
+-         ! keep Q/(1-qv) fixed (physics' dry definition, set_state_pdry); in the dry basis
++         ! keep Q/(1-qw) fixed (qw: the water in dp3d, as in pdeldry); in the dry basis
+          ! their Q is already the dry mixing ratio and is left unchanged.
+          do ie = nets, nete
+-            qv_old(:,:,:) = elem(ie)%state%Q(:,:,:,1)
++            qv_old(:,:,:) = sum(elem(ie)%state%Q(:,:,:,wq(1:nw)), dim=4)
+             do m_cnst = 1, qsize
+                if (cnst_type(m_cnst) /= 'dry') then
+                   elem(ie)%state%Q(:,:,:,m_cnst) = max(qmin(m_cnst), elem(ie)%state%Q(:,:,:,m_cnst) * &
+@@ -1568,7 +1578,7 @@ subroutine read_inidat(dyn_in)
+                do m_cnst = 1, qsize
+                   if (cnst_type(m_cnst) == 'dry') then
+                      elem(ie)%state%Q(:,:,:,m_cnst) = elem(ie)%state%Q(:,:,:,m_cnst) * &
+-                          (1._r8 - elem(ie)%state%Q(:,:,:,1)) / (1._r8 - qv_old(:,:,:))
++                          (1._r8 - sum(elem(ie)%state%Q(:,:,:,wq(1:nw)), dim=4)) / (1._r8 - qv_old(:,:,:))
+                   end if
+                end do
+             end if
+@@ -1579,7 +1589,7 @@ subroutine read_inidat(dyn_in)
+          do ie = nets, nete
+             if (inic_wet) then
+                psdry_tmp(:,:,ie) = elem(ie)%state%ps_v(:,:,TimeLevel%n0) - &
+-                    sum(elem(ie)%state%dp3d(:,:,:,TimeLevel%n0)*elem(ie)%state%Q(:,:,:,1), dim=3)
++                    sum(elem(ie)%state%dp3d(:,:,:,TimeLevel%n0)*sum(elem(ie)%state%Q(:,:,:,wq(1:nw)), dim=4), dim=3)
+             else
+                psdry_tmp(:,:,ie) = elem(ie)%state%ps_v(:,:,TimeLevel%n0)
+             end if
+@@ -1593,13 +1603,13 @@ subroutine read_inidat(dyn_in)
+    end if
+ 
+    ! theta-l is a moist-pressure dycore holding all tracers as moist mixing ratios.
+-   ! A PSDRY IC carries dry pressure and dry mixing ratios: add the vapor column to PS
++   ! A PSDRY IC carries dry pressure and dry mixing ratios: add the water column to PS
+    ! and convert every tracer to moist, conserving each tracer's mass per level.
+    if (.not. inic_wet .and. iam < par%nprocs) then
+       do ie = 1, nelemd
+          dp_dry(:,:,:) = elem(ie)%state%dp3d(:,:,:,1)          ! hybrid dp from PSDRY
+          elem(ie)%state%ps_v(:,:,tl) = elem(ie)%state%ps_v(:,:,tl) + &
+-              sum(elem(ie)%state%Q(:,:,:,1)*dp_dry(:,:,:), dim=3)
++              sum(sum(elem(ie)%state%Q(:,:,:,wq(1:nw)), dim=4)*dp_dry(:,:,:), dim=3)
+          do k = 1, nlev
+             dp_wet(:,:,k) = (hvcoord%hyai(k+1) - hvcoord%hyai(k))*ps0 + &
+                             (hvcoord%hybi(k+1) - hvcoord%hybi(k))*elem(ie)%state%ps_v(:,:,tl)
+diff --git a/src/physics/cam/physpkg.F90 b/src/physics/cam/physpkg.F90
+index 7fc3471e..32f97f87 100644
+--- a/src/physics/cam/physpkg.F90
++++ b/src/physics/cam/physpkg.F90
+@@ -1455,6 +1455,9 @@ contains
+     real(r8) :: tmp_pdel  (pcols,pver) ! tmp space
+     real(r8) :: tmp_ps    (pcols)      ! tmp space
+     real(r8) :: tmp_cpcv  (pcols,pver) ! tmp space
++    real(r8) :: tmp_pint  (pcols,pverp) ! tmp space
++    real(r8) :: tmp_lnpint(pcols,pverp) ! tmp space
++    real(r8) :: tmp_rpdel (pcols,pver)  ! tmp space
+     real(r8) :: scaling(pcols,pver)
+     logical  :: moist_mixing_ratio_dycore
+ 
+@@ -2021,6 +2024,9 @@ contains
+       tmp_pdel(:ncol,:pver)        = state%pdel(:ncol,:pver)
+       tmp_ps(:ncol)                = state%ps(:ncol)
+       tmp_cpcv(:ncol,:pver)        = cp_or_cv_dycore(:ncol,:pver,lchnk)
++      tmp_pint(:ncol,:pverp)       = state%pint(:ncol,:pverp)
++      tmp_lnpint(:ncol,:pverp)     = state%lnpint(:ncol,:pverp)
++      tmp_rpdel(:ncol,:pver)       = state%rpdel(:ncol,:pver)
+       if (trim(cam_take_snapshot_before) == "physics_dme_adjust") then
+         call cam_snapshot_all_outfld_tphysac(cam_snapshot_before_num, state, tend, cam_in, cam_out, pbuf,&
+              fh2o, surfric, obklen, flx_heat)
+@@ -2043,6 +2049,9 @@ contains
+       state%pdel(:ncol,:pver)     = tmp_pdel(:ncol,:pver)
+       state%ps(:ncol)             = tmp_ps(:ncol)
+       cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
++      state%pint(:ncol,:pverp)    = tmp_pint(:ncol,:pverp)
++      state%lnpint(:ncol,:pverp)  = tmp_lnpint(:ncol,:pverp)
++      state%rpdel(:ncol,:pver)    = tmp_rpdel(:ncol,:pver)
+     else
+       !
+       ! for moist-mixing ratio based dycores
+diff --git a/src/physics/cam7/physpkg.F90 b/src/physics/cam7/physpkg.F90
+index 0f232eb8..d2338abf 100644
+--- a/src/physics/cam7/physpkg.F90
++++ b/src/physics/cam7/physpkg.F90
+@@ -1542,6 +1542,9 @@ contains
+     real(r8) :: tmp_pdel  (pcols,pver) ! tmp space
+     real(r8) :: tmp_ps    (pcols)      ! tmp space
+     real(r8) :: tmp_cpcv  (pcols,pver) ! tmp space
++    real(r8) :: tmp_pint  (pcols,pverp) ! tmp space
++    real(r8) :: tmp_lnpint(pcols,pverp) ! tmp space
++    real(r8) :: tmp_rpdel (pcols,pver)  ! tmp space
+     real(r8) :: scaling(pcols,pver)
+     logical  :: moist_mixing_ratio_dycore
+ 
+@@ -2610,6 +2613,9 @@ contains
+       tmp_pdel(:ncol,:pver)        = state%pdel(:ncol,:pver)
+       tmp_ps(:ncol)                = state%ps(:ncol)
+       tmp_cpcv(:ncol,:pver)        = cp_or_cv_dycore(:ncol,:pver,lchnk)
++      tmp_pint(:ncol,:pverp)       = state%pint(:ncol,:pverp)
++      tmp_lnpint(:ncol,:pverp)     = state%lnpint(:ncol,:pverp)
++      tmp_rpdel(:ncol,:pver)       = state%rpdel(:ncol,:pver)
+       if (trim(cam_take_snapshot_before) == "physics_dme_adjust") then
+          call cam_snapshot_all_outfld_tphysac(cam_snapshot_before_num, state, tend, cam_in, cam_out, pbuf,&
+                     fh2o, surfric, obklen, flx_heat, cmfmc, dlf, det_s, det_ice, net_flx)
+@@ -2632,6 +2638,9 @@ contains
+       state%pdel(:ncol,:pver)     = tmp_pdel(:ncol,:pver)
+       state%ps(:ncol)             = tmp_ps(:ncol)
+       cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
++      state%pint(:ncol,:pverp)    = tmp_pint(:ncol,:pverp)
++      state%lnpint(:ncol,:pverp)  = tmp_lnpint(:ncol,:pverp)
++      state%rpdel(:ncol,:pver)    = tmp_rpdel(:ncol,:pver)
+     else
+       !
+       ! for moist-mixing ratio based dycores
+diff --git a/src/physics/simple/physpkg.F90 b/src/physics/simple/physpkg.F90
+index 8c82e240..e7846bd8 100644
+--- a/src/physics/simple/physpkg.F90
++++ b/src/physics/simple/physpkg.F90
+@@ -564,6 +564,9 @@ contains
+     real(r8) :: tmp_pdel  (pcols,pver)       ! tmp space
+     real(r8) :: tmp_ps    (pcols)            ! tmp space
+     real(r8) :: tmp_cpcv  (pcols,pver)       ! tmp space
++    real(r8) :: tmp_pint  (pcols,pverp) ! tmp space
++    real(r8) :: tmp_lnpint(pcols,pverp) ! tmp space
++    real(r8) :: tmp_rpdel (pcols,pver)  ! tmp space
+     real(r8) :: scaling(pcols,pver)
+     !--------------------------------------------------------------------------
+ 
+@@ -691,6 +694,9 @@ contains
+         tmp_pdel(:ncol,:pver)        = state%pdel(:ncol,:pver)
+         tmp_ps(:ncol)                = state%ps(:ncol)
+         tmp_cpcv(:ncol,:pver)        = cp_or_cv_dycore(:ncol,:pver,lchnk)
++        tmp_pint(:ncol,:pverp)       = state%pint(:ncol,:pverp)
++        tmp_lnpint(:ncol,:pverp)     = state%lnpint(:ncol,:pverp)
++        tmp_rpdel(:ncol,:pver)       = state%rpdel(:ncol,:pver)
+         if (trim(cam_take_snapshot_before) == "physics_dme_adjust") then
+           call cam_snapshot_all_outfld(cam_snapshot_before_num, state, tend, cam_in, cam_out, pbuf)
+         end if
+@@ -711,6 +717,9 @@ contains
+         state%pdel(:ncol,:pver)     = tmp_pdel(:ncol,:pver)
+         state%ps(:ncol)             = tmp_ps(:ncol)
+         cp_or_cv_dycore(:ncol,:pver,lchnk) = tmp_cpcv(:ncol,:pver)
++        state%pint(:ncol,:pverp)    = tmp_pint(:ncol,:pverp)
++        state%lnpint(:ncol,:pverp)  = tmp_lnpint(:ncol,:pverp)
++        state%rpdel(:ncol,:pver)    = tmp_rpdel(:ncol,:pver)
+       else
+         !
+         ! for moist-mixing ratio based dycores
+-- 
+2.43.0
+
