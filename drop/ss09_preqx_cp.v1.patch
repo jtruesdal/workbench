@@ -1,0 +1,88 @@
+From 0968154f32cad90370d648c2ce2af6287c8e1547 Mon Sep 17 00:00:00 2001
+From: John Truesdale <jet@ucar.edu>
+Date: Fri, 18 Dec 2026 19:51:43 +0000
+Subject: [PATCH] SE-NH: preqx heat capacity for the physics temperature
+ scaling
+
+cp_or_cv_dycore for SENH is the theta-l constant-kappa enthalpy cpd*R*/Rd.
+For preqx, use HOMME's own cp: cp* of the active species with use_cpstar=1,
+otherwise cpairv (the scaling is then 1).  dyn_init sets the preqx case.
+
+From the Copilot review of #119.
+---
+ src/dynamics/senh/dyn_comp.F90 |  5 ++++-
+ src/utils/air_composition.F90  | 28 +++++++++++++++++++---------
+ 2 files changed, 23 insertions(+), 10 deletions(-)
+
+diff --git a/src/dynamics/senh/dyn_comp.F90 b/src/dynamics/senh/dyn_comp.F90
+index 8cc45180..54dac779 100644
+--- a/src/dynamics/senh/dyn_comp.F90
++++ b/src/dynamics/senh/dyn_comp.F90
+@@ -682,7 +682,8 @@ subroutine dyn_init(dyn_in, dyn_out)
+     use air_composition,    only: thermodynamic_active_species_liq_idx_dycore,thermodynamic_active_species_ice_idx_dycore
+     use air_composition,    only: thermodynamic_active_species_liq_num, thermodynamic_active_species_ice_num
+     use air_composition,    only: dry_air_species_num
+-    use control_mod,        only: water_loading, num_condensates, condensate_idx, max_condensates
++    use control_mod,        only: water_loading, num_condensates, condensate_idx, max_condensates, use_cpstar
++    use air_composition,    only: senh_constant_kappa, senh_use_cpstar
+     use dyn_grid,         only: elem
+     use cam_control_mod,  only: aqua_planet, ideal_phys, adiabatic
+     use cam_instance,     only: inst_index
+@@ -770,6 +771,8 @@ subroutine dyn_init(dyn_in, dyn_out)
+        call endrun(sub//': water_species_in_air may list only Q for the preqx target')
+     end if
+     water_loading = .false.
++    senh_constant_kappa = .false.
++    senh_use_cpstar     = use_cpstar == 1
+ #endif
+     if (masterproc) then
+        write(iulog,*) sub//': HOMME water_loading = ', water_loading
+diff --git a/src/utils/air_composition.F90 b/src/utils/air_composition.F90
+index a5627a09..35e77725 100644
+--- a/src/utils/air_composition.F90
++++ b/src/utils/air_composition.F90
+@@ -18,6 +18,9 @@ module air_composition
+    public :: get_cp_dry
+    ! get_cp: (generalized) heat capacity
+    public :: get_cp
++   ! SENH heat capacity: theta-l constant-kappa enthalpy, or HOMME preqx's cp (cp* if use_cpstar)
++   logical, public :: senh_constant_kappa = .true.
++   logical, public :: senh_use_cpstar     = .false.
+    ! get_R_dry: (generalized) dry air gas constant
+    public :: get_R_dry
+    ! get_R: Compute generalized R
+@@ -681,15 +684,22 @@ CONTAINS
+         cp_or_cv_dycore(:ncol,:,lchnk)=cp_or_cv_dycore(:ncol,:,lchnk)*&
+              (cpairv(:ncol,:,lchnk)-rairv(:ncol,:,lchnk)) /rairv(:ncol,:,lchnk)
+       else if (dycore_is('SENH')) then
+-         call get_R(mmr(:ncol,:,:), thermodynamic_active_species_idx, &
+-             cp_or_cv_dycore(:ncol,:,lchnk), fact=to_dry_factor, Rdry=rairv(:ncol,:,lchnk))
+-        !
+-        ! internal energy coefficient for SENH which uses a constant-kappa approximation
+-        ! (equation 93 in Eldred et al. 2023; https://rmets.onlinelibrary.wiley.com/doi/epdf/10.1002/qj.4353)
+-        ! cp = cpd * R/Rd
+-        !
+-        cp_or_cv_dycore(:ncol,:,lchnk)=cp_or_cv_dycore(:ncol,:,lchnk)*&
+-             cpairv(:ncol,:,lchnk) / rairv(:ncol,:,lchnk)
++        if (senh_constant_kappa) then
++          call get_R(mmr(:ncol,:,:), thermodynamic_active_species_idx, &
++               cp_or_cv_dycore(:ncol,:,lchnk), fact=to_dry_factor, Rdry=rairv(:ncol,:,lchnk))
++          !
++          ! internal energy coefficient for SENH theta-l, which uses a constant-kappa approximation
++          ! (equation 93 in Eldred et al. 2023; https://rmets.onlinelibrary.wiley.com/doi/epdf/10.1002/qj.4353)
++          ! cp = cpd * R/Rd
++          !
++          cp_or_cv_dycore(:ncol,:,lchnk)=cp_or_cv_dycore(:ncol,:,lchnk)*&
++               cpairv(:ncol,:,lchnk) / rairv(:ncol,:,lchnk)
++        else if (senh_use_cpstar) then
++          call get_cp(mmr(:ncol,:,:),.false.,cp_or_cv_dycore(:ncol,:,lchnk), factor=to_dry_factor,    &
++               active_species_idx_dycore=thermodynamic_active_species_idx,cpdry=cpairv(:ncol,:,lchnk))
++        else
++          cp_or_cv_dycore(:ncol,:,lchnk) = cpairv(:ncol,:,lchnk)
++        end if
+       else if (vcoord==vc_moist_pressure) then
+         ! no update needed for moist pressure vcoord
+       else
+-- 
+2.43.0
+
