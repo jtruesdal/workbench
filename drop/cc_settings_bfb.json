@@ -21,9 +21,9 @@
       "Bash(*qbg*)",
       "Bash(*case.submit*)",
       "Bash(*xmlchange*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh nl*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh submit*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh setup*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh nl*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh submit*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh setup*)",
       "Bash(*>*)"
     ],
     "allow": [
@@ -41,10 +41,12 @@
       "Bash(wc*)",
       "Bash(git --no-pager*)",
       "Bash(git status*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh hashdiff*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh hxxdiff*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh ranks*)",
-      "Bash(bash ~/inbox/bfb_debug.v5.sh dumps*)"
+      "Bash(bash ~/inbox/bfb_debug.v*.sh hashdiff*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh hxxdiff*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh ranks*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh dumps*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh hxxranks*)",
+      "Bash(bash ~/inbox/bfb_debug.v*.sh hxxdumps*)"
     ],
     "defaultMode": "default",
     "disableAutoMode": "disable"
