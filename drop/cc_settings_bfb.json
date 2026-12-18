@@ -1,0 +1,49 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(git push*)",
+      "Bash(git tag*)",
+      "Bash(git commit*)",
+      "Bash(git am*)",
+      "Bash(git apply*)",
+      "Bash(git reset*)",
+      "Bash(git checkout*)",
+      "Bash(git switch*)",
+      "Bash(git rebase*)",
+      "Bash(git merge*)",
+      "Bash(*create_test*)",
+      "Bash(*case.build*)",
+      "Bash(rm -rf*)"
+    ],
+    "ask": [
+      "Edit",
+      "Write",
+      "Bash(*qbg*)",
+      "Bash(*case.submit*)",
+      "Bash(*xmlchange*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh nl*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh submit*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh setup*)"
+    ],
+    "allow": [
+      "Read",
+      "Grep",
+      "Glob",
+      "Bash(qstat*)",
+      "Bash(ls*)",
+      "Bash(cat*)",
+      "Bash(head*)",
+      "Bash(tail*)",
+      "Bash(zcat*)",
+      "Bash(zgrep*)",
+      "Bash(grep*)",
+      "Bash(wc*)",
+      "Bash(git --no-pager*)",
+      "Bash(git status*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh hashdiff*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh hxxdiff*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh ranks*)",
+      "Bash(bash ~/inbox/bfb_debug.v5.sh dumps*)"
+    ]
+  }
+}
