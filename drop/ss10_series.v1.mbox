@@ -1,0 +1,202 @@
+From fba54bb3fca2ca9f27e322cbaa89f41874ca7efb Mon Sep 17 00:00:00 2001
+From: John Truesdale <jet@ucar.edu>
+Date: Mon, 21 Dec 2026 21:07:26 +0000
+Subject: [PATCH 1/2] SE-NH: initial-file writer uses the water in dp3d for dry
+ tracers
+
+diag_dynvar_ic writes 'dry' constituents as q_moist/(1-qw), qw = the water
+carried in dp3d (vapor, and the listed condensates with loading on), the
+inverse of read_inidat's conversion.  Unchanged for water_species_in_air='Q'.
+
+From the Copilot review of #119.
+---
+ src/dynamics/senh/stepon.F90 | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/src/dynamics/senh/stepon.F90 b/src/dynamics/senh/stepon.F90
+index 3d3e7fcf..1f5e9c56 100644
+--- a/src/dynamics/senh/stepon.F90
++++ b/src/dynamics/senh/stepon.F90
+@@ -588,6 +588,7 @@ subroutine diag_dynvar_ic(elem)
+    use air_composition,        only: thermodynamic_active_species_idx
+    use air_composition,        only: thermodynamic_active_species_idx_dycore
+    use hycoef,                 only: hyai, hybi, ps0
++   use control_mod,            only: water_loading, num_condensates, condensate_idx, max_condensates
+    ! arguments
+    type(element_t) , intent(in)    :: elem(1:nelemd)
+ 
+@@ -604,6 +605,7 @@ subroutine diag_dynvar_ic(elem)
+    real(r8)              :: qtmp(np,np,nlev), dp_ref(np,np,nlev), ps_ref(np,np)
+    real(r8), allocatable :: factor_array(:,:,:)
+    integer               :: astat
++   integer               :: nw, wq(1+max_condensates)  ! water tracers in dp3d
+    character(len=*), parameter :: prefix = 'diag_dynvar_ic: '
+    !----------------------------------------------------------------------------
+ 
+@@ -700,6 +702,14 @@ subroutine diag_dynvar_ic(elem)
+       allocate(factor_array(np,np,nlev),stat=astat)
+       if (astat /= 0) call endrun(prefix//"Allocate factor_array failed")
+ 
++      ! water tracers in dp3d: vapor (tracer 1), and the listed condensates with loading
++      nw    = 1
++      wq(1) = 1
++      if (water_loading) then
++         wq(2:1+num_condensates) = condensate_idx(1:num_condensates)
++         nw = 1 + num_condensates
++      end if
++
+       do ie = 1, nelemd
+          call get_temperature(elem(ie),temperature,hvcoord,tl_f)
+          call outfld('T&IC' ,RESHAPE(temperature(:,:,:), (/npsq,nlev/))    ,npsq,ie)
+@@ -707,9 +717,10 @@ subroutine diag_dynvar_ic(elem)
+          call outfld('V&IC', RESHAPE(elem(ie)%state%v(:,:,2,:,tl_f), (/npsq,nlev/)), npsq, ie)
+ 
+          ! theta-l holds all tracers as moist mixing ratios (Qdp/dp3d).  Write the IC in
+-         ! CAM's convention: 'wet' constituents moist, 'dry' constituents dry, using physics'
+-         ! dry definition (set_state_pdry): q_dry = q_moist/(1 - qv).  read_inidat inverts this.
+-         factor_array(:,:,:) = 1.0_r8/(1.0_r8 - elem(ie)%state%Qdp(:,:,:,1,tl_qdp)/ &
++         ! CAM's convention: 'wet' constituents moist, 'dry' constituents dry, with the dry
++         ! definition of pdeldry: q_dry = q_moist/(1 - qw), qw = the water in dp3d.
++         ! read_inidat inverts this.
++         factor_array(:,:,:) = 1.0_r8/(1.0_r8 - sum(elem(ie)%state%Qdp(:,:,:,wq(1:nw),tl_qdp), dim=4)/ &
+               elem(ie)%state%dp3d(:,:,:,tl_f))
+          do m_cnst = 1, qsize
+             if (cnst_type(m_cnst) == 'wet') then
+-- 
+2.43.0
+
+
+From 279c63a7a9a161d6c7447bd6310651ca1dbd91c7 Mon Sep 17 00:00:00 2001
+From: John Truesdale <jet@ucar.edu>
+Date: Mon, 21 Dec 2026 21:07:26 +0000
+Subject: [PATCH 2/2] aux_cam_e3sm: condensate-loading and thermodynamic-budget
+ tests
+
+New testmods outfrq9s_thetal_cl and outfrq9s_thetal_kokkos_cl (condensate
+loading on: water_species_in_air with the MG3 condensates) and
+outfrq9s_thetal_budget (thermo_budget_history), and eleven aux_cam_e3sm
+tests: ERS, PET, SMS_D with loading on (theta-l), ERS with loading on
+(theta-l_kokkos), SMS_D with the budgets on.
+---
+ cime_config/testdefs/testlist_cam.xml         | 51 +++++++++++++++++++
+ .../outfrq9s_thetal_budget/include_user_mods  |  1 +
+ .../cam/outfrq9s_thetal_budget/user_nl_cam    |  1 +
+ .../cam/outfrq9s_thetal_cl/include_user_mods  |  1 +
+ .../cam/outfrq9s_thetal_cl/user_nl_cam        |  1 +
+ .../include_user_mods                         |  1 +
+ .../cam/outfrq9s_thetal_kokkos_cl/user_nl_cam |  1 +
+ 7 files changed, 57 insertions(+)
+ create mode 100644 cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/include_user_mods
+ create mode 100644 cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/user_nl_cam
+ create mode 100644 cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/include_user_mods
+ create mode 100644 cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/user_nl_cam
+ create mode 100644 cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/include_user_mods
+ create mode 100644 cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/user_nl_cam
+
+diff --git a/cime_config/testdefs/testlist_cam.xml b/cime_config/testdefs/testlist_cam.xml
+index fb41d3d9..f4a1d71b 100644
+--- a/cime_config/testdefs/testlist_cam.xml
++++ b/cime_config/testdefs/testlist_cam.xml
+@@ -2899,6 +2899,57 @@
+       <option name="comment">theta-l hydrostatic exact restart</option>
+     </options>
+   </test>
++  <test compset="FHISTC_LTso" grid="ne3pg3_ne3pg3_mt232" name="ERS_Ln9" testmods="cam/outfrq9s_thetal_cl" supported="false">
++    <machines>
++      <machine name="derecho" compiler="intel" category="aux_cam_e3sm"/>
++      <machine name="derecho" compiler="gnu" category="aux_cam_e3sm"/>
++    </machines>
++    <options>
++      <option name="wallclock">00:20:00</option>
++      <option name="comment">theta-l condensate loading exact restart</option>
++    </options>
++  </test>
++  <test compset="FHISTC_LTso" grid="ne3pg3_ne3pg3_mt232" name="PET_Ln9" testmods="cam/outfrq9s_thetal_cl" supported="false">
++    <machines>
++      <machine name="derecho" compiler="intel" category="aux_cam_e3sm"/>
++    </machines>
++    <options>
++      <option name="wallclock">00:20:00</option>
++      <option name="comment">theta-l condensate loading threading</option>
++    </options>
++  </test>
++  <test compset="FHISTC_LTso" grid="ne3pg3_ne3pg3_mt232" name="SMS_D_Ln9" testmods="cam/outfrq9s_thetal_cl" supported="false">
++    <machines>
++      <machine name="derecho" compiler="intel" category="aux_cam_e3sm"/>
++      <machine name="derecho" compiler="gnu" category="aux_cam_e3sm"/>
++      <machine name="izumi" compiler="gnu" category="aux_cam_e3sm"/>
++      <machine name="izumi" compiler="nag" category="aux_cam_e3sm"/>
++    </machines>
++    <options>
++      <option name="wallclock">00:20:00</option>
++      <option name="comment">theta-l condensate loading debug/FPE</option>
++    </options>
++  </test>
++  <test compset="FHISTC_LTso" grid="ne3pg3_ne3pg3_mt232" name="ERS_Ln9" testmods="cam/outfrq9s_thetal_kokkos_cl" supported="false">
++    <machines>
++      <machine name="derecho" compiler="intel" category="aux_cam_e3sm"/>
++      <machine name="derecho" compiler="gnu" category="aux_cam_e3sm"/>
++    </machines>
++    <options>
++      <option name="wallclock">00:20:00</option>
++      <option name="comment">theta-l_kokkos condensate loading exact restart</option>
++    </options>
++  </test>
++  <test compset="FHISTC_LTso" grid="ne3pg3_ne3pg3_mt232" name="SMS_D_Ln9" testmods="cam/outfrq9s_thetal_budget" supported="false">
++    <machines>
++      <machine name="derecho" compiler="intel" category="aux_cam_e3sm"/>
++      <machine name="derecho" compiler="gnu" category="aux_cam_e3sm"/>
++    </machines>
++    <options>
++      <option name="wallclock">00:20:00</option>
++      <option name="comment">theta-l thermodynamic budgets (dycore_budget checks)</option>
++    </options>
++  </test>
+   <test compset="FHISTC_LTso" grid="ne3pg3_ne3pg3_mt232" name="ERP_Ln9" testmods="cam/outfrq9s_thetal" supported="false">
+     <machines>
+       <machine name="derecho" compiler="intel" category="aux_cam_e3sm"/>
+diff --git a/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/include_user_mods b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/include_user_mods
+new file mode 100644
+index 00000000..662b9a38
+--- /dev/null
++++ b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/include_user_mods
+@@ -0,0 +1 @@
++../outfrq9s_thetal
+diff --git a/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/user_nl_cam b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/user_nl_cam
+new file mode 100644
+index 00000000..a8b6c80d
+--- /dev/null
++++ b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_budget/user_nl_cam
+@@ -0,0 +1 @@
++thermo_budget_history = .true.
+diff --git a/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/include_user_mods b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/include_user_mods
+new file mode 100644
+index 00000000..662b9a38
+--- /dev/null
++++ b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/include_user_mods
+@@ -0,0 +1 @@
++../outfrq9s_thetal
+diff --git a/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/user_nl_cam b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/user_nl_cam
+new file mode 100644
+index 00000000..db5d0730
+--- /dev/null
++++ b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_cl/user_nl_cam
+@@ -0,0 +1 @@
++water_species_in_air = 'Q','CLDLIQ','CLDICE','RAINQM','SNOWQM','GRAUQM'
+diff --git a/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/include_user_mods b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/include_user_mods
+new file mode 100644
+index 00000000..925c3580
+--- /dev/null
++++ b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/include_user_mods
+@@ -0,0 +1 @@
++../outfrq9s_thetal_kokkos
+diff --git a/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/user_nl_cam b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/user_nl_cam
+new file mode 100644
+index 00000000..db5d0730
+--- /dev/null
++++ b/cime_config/testdefs/testmods_dirs/cam/outfrq9s_thetal_kokkos_cl/user_nl_cam
+@@ -0,0 +1 @@
++water_species_in_air = 'Q','CLDLIQ','CLDICE','RAINQM','SNOWQM','GRAUQM'
+-- 
+2.43.0
+
