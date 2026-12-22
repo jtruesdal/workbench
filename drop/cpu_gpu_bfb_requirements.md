@@ -46,10 +46,25 @@ Notes:
   use a portable implementation on both sides. HOMME's `HOMMEXX_BFB_TESTING` replaces
   `pow` with `bfb_pow`, a series approximation; **its Fortran side must use the same
   series** (`HOMMEXX_ENABLE_GPU_F90`), **and so must the CPU build's C++**.
+- **Check the per-file flags, not just the global ones.** Machine configurations often give
+  performance-critical files extra options (CESM's `Depends.nvhpc` compiles five HOMME files
+  with `-O3 -Mfprelaxed=div`), appended after `-Kieee`, so they override it. Read the actual
+  compile line of each file in the build log. We found one by replaying a time step: the
+  compiled Fortran computed `a*(b + c)` where the source says `a*b + a*c`.
 - **Untyped literals** (`0.5` instead of `0.5_r8`) are single precision, and compilers
   promote them differently (a CAM-SIMA TEMPO finding).
-- **Subnormals** were essential for the CAM-SIMA physics; in our dycore tests no
-  subnormals arose, but the setting costs nothing and belongs in the configuration.
+- **Subnormals matter, and the setting must reach every MPI rank.** Clear FTZ/DAZ on every
+  rank (and re-check before each dycore call): our first version did it on the master rank
+  only, and the other 23 ranks kept flushing. In the PPM vertical remap, products of tiny
+  tracer differences (~1e-321) are subnormal; flushing them flipped a limiter branch on the
+  CPU only. Log the state as a count over all ranks, so the log proves it.
+- **Every non-correctly-rounded library function on the shared path needs a portable
+  replacement**, not just `pow`. `sqrt`, `+ - * /` are correctly rounded on both CPU and GPU;
+  `exp`, `log`, `sin`, `cos`, `atan`, ... are not, and glibc and CUDA can differ in the last
+  bit. COMPOSE's `atan` (departure points to cube-face coordinates, `cubed_sphere_map = 0`)
+  made every advected tracer differ after one step; fdlibm's `atan` (the algorithm Java's
+  `StrictMath` reproduces: only IEEE arithmetic) fixed it. Search the whole code path for
+  these calls.
 
 ## 3. Code requirements
 
@@ -70,7 +85,15 @@ Notes:
    varies from run to run (a CAM-SIMA PUMAS finding).
 5. **Consistent physical constants** between parts of the code. Not a CPU/GPU issue as
    such, but it creates large differences between implementations (CAM's Fortran HOMME
-   and Hommexx hard-code different `p0`, `R`, `c_p`, Earth radius and water-vapor `c_p`).
+   uses CAM's `p0`, `R`, `c_p`, while Hommexx hard-codes HOMME's).
+6. **The same initial state in every copy of it.** Two implementations can keep a quantity
+   in two forms (tracer mass `Qdp` and mixing ratio `Q`); if one derives `Q` from `Qdp` at
+   startup and the other keeps the value it was given, they differ in the last bit from the
+   first step.
+7. **Diagnose by elimination, then replay.** Exact per-stage fingerprints inside the
+   dycore located each difference to one stage of one step; dumps of one column's inputs
+   and outputs, replayed offline with exact IEEE arithmetic (and again with flush-to-zero),
+   identified the exact cause in minutes.
 
 ## 4. How to test it
 
@@ -88,11 +111,18 @@ Notes:
   switch pieces off one at a time (tracer hyperviscosity off; Eulerian transport instead
   of semi-Lagrangian).
 
-## 5. Where StormSPEED stands (Dec 17, 2026)
+## 5. Where StormSPEED stands (Dec 21, 2026)
 
-- With HOMME's **Eulerian** tracer transport: dynamics, tracers, hyperviscosity and CAM
-  physics give **identical history files** on GPU and CPU; the per-step hashes differed
-  only in signs of zero (final confirmation run pending).
-- With **COMPOSE** (semi-Lagrangian transport): every advected tracer differs after one
-  step while dynamics stays identical. Next: `COMPOSE_MIMIC_GPU`, and a question to the
-  COMPOSE developers.
+**CAM with the theta-l_kokkos dycore is bit-for-bit between one A100 GPU node and the CPU**
+(24 ranks each, ne30pg2, FKESSLER), on the default grid: history files identical and exact
+fingerprints identical at every coupling step and at every tracer stage inside the dycore,
+for HOMME's Eulerian transport, for COMPOSE semi-Lagrangian transport, and for the
+GPU-resident coupling. What it took, beyond section 2: flush-to-zero cleared on every rank
+(the PPM remap's subnormals), and a portable `atan` in COMPOSE. Not needed: COMPOSE's
+`COMPOSE_MIMIC_GPU` (its CPU and GPU code paths give identical arithmetic).
+
+**The Fortran theta-l dycore and its C++ port (theta-l_kokkos) are also bit-for-bit in
+CAM** (Dec 21, CPU, identical history files), a validation of the port. What it took: the
+CAM special case of the tracer forcing's moisture adjustment (`adjust_ps`) added to the
+C++, the same initial mixing ratio in both, and the per-file `-O3 -Mfprelaxed=div` removed
+from the Fortran HOMME files in BFB builds.
